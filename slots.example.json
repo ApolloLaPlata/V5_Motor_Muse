@@ -1,0 +1,11 @@
+{
+  "1": {
+    "name": "Conta Social 01",
+    "proxy_url": "http://USUARIO:SENHA@IP_PROXY:PORTA",
+    "expected_ip": "",
+    "proxy_mode": "proxy",
+    "locale": "pt-BR",
+    "timezone": "America/Sao_Paulo",
+    "geolocation": {"latitude": -23.5505, "longitude": -46.6333}
+  }
+}
