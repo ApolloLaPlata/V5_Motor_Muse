@@ -81,6 +81,20 @@ def main() -> None:
     p_sc.add_argument("--slot", type=int, default=1)
     p_sc.add_argument("--full", action="store_true")
 
+    p_key = sub.add_parser("key")
+    p_key.add_argument("--slot", type=int, default=1)
+    p_key.add_argument("--key", required=True, help="ex.: Enter, Tab, Backspace, ArrowDown, Escape")
+
+    p_scr = sub.add_parser("scroll")
+    p_scr.add_argument("--slot", type=int, default=1)
+    p_scr.add_argument("--dx", type=float, default=0)
+    p_scr.add_argument("--dy", type=float, default=0)
+
+    p_rsz = sub.add_parser("resize")
+    p_rsz.add_argument("--slot", type=int, default=1)
+    p_rsz.add_argument("--width", type=int, required=True)
+    p_rsz.add_argument("--height", type=int, required=True)
+
     p_ck = sub.add_parser("cookies")
     p_ck.add_argument("--slot", type=int, default=1)
 
@@ -122,6 +136,12 @@ def main() -> None:
         print(json.dumps(_req("POST", "/api/agent/eval", {"accountId": args.slot, "script": args.script}), indent=2, ensure_ascii=False))
     elif args.cmd == "screenshot":
         print(json.dumps(_req("POST", f"/api/agent/screenshot?accountId={args.slot}&full_page={'true' if args.full else 'false'}"), indent=2, ensure_ascii=False))
+    elif args.cmd == "key":
+        print(json.dumps(_req("POST", "/api/agent/key", {"accountId": args.slot, "key": args.key}), indent=2, ensure_ascii=False))
+    elif args.cmd == "scroll":
+        print(json.dumps(_req("POST", "/api/agent/scroll", {"accountId": args.slot, "delta_x": args.dx, "delta_y": args.dy}), indent=2, ensure_ascii=False))
+    elif args.cmd == "resize":
+        print(json.dumps(_req("POST", "/api/agent/resize", {"accountId": args.slot, "width": args.width, "height": args.height}), indent=2, ensure_ascii=False))
     elif args.cmd == "cookies":
         print(json.dumps(_req("GET", f"/api/agent/cookies?accountId={args.slot}"), indent=2, ensure_ascii=False))
     elif args.cmd == "close":

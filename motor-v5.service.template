@@ -1,0 +1,20 @@
+[Unit]
+Description=Motor V5 Linux — navegador com proxy (Muse VM)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__MOTOR_USER__
+WorkingDirectory=__MOTOR_DIR__
+Environment=HOME=__MOTOR_HOME__
+EnvironmentFile=__MOTOR_DIR__/.env
+ExecStart=__MOTOR_DIR__/.venv/bin/python -u __MOTOR_DIR__/motor_server.py
+Restart=always
+RestartSec=5
+KillMode=control-group
+StandardOutput=append:__MOTOR_DIR__/motor_v5.log
+StandardError=append:__MOTOR_DIR__/motor_v5.log
+
+[Install]
+WantedBy=multi-user.target
