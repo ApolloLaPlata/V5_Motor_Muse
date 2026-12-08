@@ -55,6 +55,11 @@ Detalhe que faz a janela funcionar: as ações têm que chamar o motor por
 que desvia as chamadas a `127.0.0.1:5055`; sem o `--noproxy` a janela
 mostra "offline").
 
+O ajuste do viewport é padrão e automático: a janela mede a área ao
+abrir e a cada redimensionamento e chama `setviewport` com o tamanho
+exato, sozinha. A janela tem que ocupar a tela toda por padrão.
+
+
 ## Lembretes
 
 - **Persistência:** a unidade systemd `motor-v5` sobe sozinha no boot e

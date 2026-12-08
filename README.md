@@ -122,6 +122,9 @@ tela ao vivo do navegador e clique/digitação nativos. Ações publicadas:
 `127.0.0.1:5055` por `curl --noproxy '*'` (sem isso o ambiente das ações
 desvia a chamada para o proxy de saída e a janela mostra offline).
 Detalhes no TUTORIAL.md, Passo 9.
+O ajuste do viewport é padrão e automático (a janela mede a área ao
+abrir e a cada resize e chama `setviewport` com o tamanho exato,
+sozinha) — a janela ocupa a tela toda por padrão.
 
 ## Regras (invioláveis)
 

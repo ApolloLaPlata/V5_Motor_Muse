@@ -121,8 +121,11 @@ Crie um espaço web (fullstack) chamado **Motor V5**, na lateral
 - **Janela toda como navegador normal.** Sem quadrado interno, sem blocos
   internos, sem barra de digitação separada. Clique, digite e manuseie
   direto na tela (inclusive toque no celular abrindo o teclado).
-- **Viewport ajusta ao formato da janela.** O viewport muda para o tamanho
-  exato da área disponível — sem cortar, sem espaço vazio.
+- **Viewport ajusta ao formato da janela, POR PADRÃO.** O viewport muda
+  para o tamanho exato da área disponível — sem cortar, sem espaço
+  vazio. Isso é automático: a janela mede a área ao abrir e toda vez
+  que muda de tamanho, e chama `setviewport` com o tamanho exato,
+  sozinha. Se a janela não ocupa a tela toda, está errado.
 - **As 9 ações abaixo**, falando com o servidor Motor V5 local em
   `127.0.0.1:5055` (slot 1):
   `getscreen`, `clickat`, `typetext`, `presskey`, `scrollby`, `setviewport`,
