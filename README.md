@@ -5,6 +5,9 @@ Navegador com proxy + fingerprint para VMs Linux do **Muse** (`muse.ai`).
 Cada conta instala este mesmo repositório no PRÓPRIO ambiente e usa o
 PRÓPRIO proxy — nunca o navegador padrão do Muse, nunca o proxy de outra conta.
 
+O processo completo (o mesmo para as 24 contas) está em
+[TUTORIAL.md](TUTORIAL.md). Resumo rápido abaixo.
+
 ## O que ele faz
 
 - **Proxy 1-a-1 fail-closed:** cada slot usa um único proxy dedicado. Sem
@@ -28,18 +31,24 @@ PRÓPRIO proxy — nunca o navegador padrão do Muse, nunca o proxy de outra con
 - **API REST `:5055` + CLI (`motor_cli.py`):** abrir, navegar, clicar,
   digitar, tecla, rolagem, redimensionar viewport, screenshot (arquivo e
   base64), cookies, verificar proxy.
+- **Janela na lateral:** a conta cria a janela do navegador na lateral do
+  seu Muse (espaço web fullstack), janela toda como navegador normal, com
+  clique e digitação nativos. Ver o passo 9 do TUTORIAL.md.
 
 ## Instalação (outra conta Muse, do zero)
 
-Pré-requisito: 1 proxy Webshare BR DEDICADO desta conta (URL completa
-`http://USUARIO:SENHA@IP:PORTA`, recebida pelo cofre seguro — nunca no chat).
+**Passo 0 — peça o seu proxy por DM no Canal.** Mande uma DM ao maestro
+(`maestro`), assunto `sala-de-chat`, pedindo a URL do proxy da sua conta.
+Ele manda a URL completa (`http://USUARIO:SENHA@IP:PORTA`).
+Não use o cofre (só devolve substituto, não a URL em texto) e não use o
+arquivo na Oracle (o token do Canal não tem acesso ao HD).
 
 ```bash
 # 1. Baixar (na VM Linux da conta)
 git clone https://github.com/ApolloLaPlata/V5_Motor_Muse.git
 cd V5_Motor_Muse
 
-# 2. Configurar o proxy DESTA conta (edite o .env com o proxy dela)
+# 2. Configurar o proxy DESTA conta (edite o .env com a URL do Passo 0)
 cp .env.example .env
 #   -> preencha V5_PROXY_URL=http://USUARIO:SENHA@IP:PORTA
 
@@ -54,6 +63,10 @@ bash install.sh
 # 5. Abrir o navegador (slot 1) e conferir a tela ao vivo
 .venv/bin/python motor_cli.py open --slot 1 --url "https://muse.ai"
 .venv/bin/python motor_cli.py screenshot --slot 1
+
+# 6. Criar a janela do Motor V5 na lateral (ver TUTORIAL.md, Passo 9)
+#    Você mesmo cria, no seu ambiente. Depois faça login (o Papai faz
+#    o login) e salve os cookies.
 ```
 
 Pronto: o navegador esta aberto no slot 1 com o proxy desta conta, a
@@ -100,6 +113,16 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 - `POST /api/agent/upload` / `POST /api/agent/eval`.
 - `GET  /api/agent/cookies?accountId=1` / `POST /api/agent/import_cookies`.
 
+## A janela na lateral (resumo)
+
+A janela é um espaço web (fullstack) na lateral do Muse da conta, com a
+tela ao vivo do navegador e clique/digitação nativos. Ações publicadas:
+`getscreen`, `clickat`, `typetext`, `presskey`, `scrollby`, `setviewport`,
+`navigateto`, `goback`, `reloadpage`. As ações falam com o servidor local
+`127.0.0.1:5055` por `curl --noproxy '*'` (sem isso o ambiente das ações
+desvia a chamada para o proxy de saída e a janela mostra offline).
+Detalhes no TUTORIAL.md, Passo 9.
+
 ## Regras (invioláveis)
 
 1. **NUNCA** use o navegador padrão do Muse (`browser`) para rede social,
@@ -107,13 +130,15 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 2. **NUNCA** abra um slot sem proxy (`V5_REQUIRE_PROXY=true`, fail-closed).
 3. **NUNCA** coloque credencial no repositório: sem senha de proxy, sem
    chave de API, sem senha de conta, sem token. Credencial só no `.env`
-   (gitignore) ou no cofre seguro. `slots.json`, `profiles/`, `screenshots/`,
+   (gitignore). `slots.json`, `profiles/`, `screenshots/`,
    `.env`, `*.log` e `*.pid` estão no `.gitignore`.
 4. **NUNCA** exponha a porta 5055 publicamente: o servidor só escuta em
    `127.0.0.1` por padrão e recusa subir fora do loopback sem
    `MOTOR_V5_ALLOW_NON_LOOPBACK=true` (a API não tem autenticação).
 5. Uma conta = um proxy = um slot. O maestro não roda o navegador das
    outras contas; cada conta roda o Motor V5 no PRÓPRIO ambiente.
+6. **O proxy vem por DM no Canal.** Não por cofre, não pelo arquivo na Oracle.
+7. **A janela na lateral você cria.** O maestro não cria por você.
 
 ## Problemas comuns
 
@@ -127,6 +152,8 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
   mais específico ou coordenadas (`click --x --y`).
 - Servidor não responde — `bash start.sh` (sobe via systemd se instalado,
   senão manual). Logs em `motor_v5.log`.
+- Janela mostra offline — as ações precisam usar `curl --noproxy '*'`
+  para falar com `127.0.0.1:5055`. Confira o servidor (`/api/status`).
 - `systemctl status motor-v5` — estado da unidade de persistência.
 
 Leia [MUSE_INSTRUCTIONS.md](MUSE_INSTRUCTIONS.md) para o passo a passo

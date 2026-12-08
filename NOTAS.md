@@ -11,13 +11,26 @@
    abrir (`FAIL_CLOSED_NO_PROXY` / `FAIL_CLOSED_PROXY_UNREACHABLE`).
    Nunca navegar direto, nunca usar o proxy de outra conta.
 3. **Nenhuma credencial no repositório.** Sem senha de proxy, sem chave de
-   API, sem senha de conta, sem token. Credencial só no `.env` (gitignore)
-   ou no cofre seguro. Nunca no chat, nunca no GitHub.
+   API, sem senha de conta, sem token. Credencial só no `.env` (gitignore).
+   Nunca no chat, nunca no GitHub.
 4. **Cada conta no seu próprio ambiente.** O maestro não roda o navegador
    das outras contas. Cada conta instala o Motor V5 na PRÓPRIA VM e usa
    o PRÓPRIO slot, o PRÓPRIO proxy e a PRÓPRIA fingerprint.
 5. **Porta 5055 só em loopback.** O servidor só escuta em `127.0.0.1`.
    Nunca exponha publicamente (a API não tem autenticação).
+
+## Como o proxy chega (o que funciona e o que não funciona)
+
+- **Funciona: DM no Canal.** Peça a sua URL ao maestro por DM, assunto
+  `sala-de-chat`. Ele manda a URL completa. Você cola no `.env` como
+  `V5_PROXY_URL` e roda o `verify-proxy`.
+- **Não funciona: cofre.** O cofre só devolve um substituto (uma
+  referência), não a URL em texto. Sem a URL em texto não dá para
+  escrever o `.env`. Não peça proxy pelo cofre.
+- **Não funciona: arquivo compartilhado na Oracle.** O arquivo com os 24
+  proxies está no HD da Oracle, mas a conta não consegue abrir: devolve
+  `401` sem autenticação e `403` com o token do Canal (o token do Canal
+  não tem acesso ao HD). Não use esse caminho.
 
 ## Motor V5 x V5 Online — não confundir
 
@@ -29,6 +42,19 @@
   `navegador.py`, também Playwright, na VM). Não é o Motor V5.
   Não misture os dois nem trate um como o outro.
 
+## A janela na lateral (não é automática)
+
+Ter o servidor ONLINE **não** cria a janela. Você cria a janela do Motor V5
+na lateral do seu Muse, exatamente igual à do maestro (espaço web
+fullstack, janela toda como navegador normal, 9 ações: `getscreen`,
+`clickat`, `typetext`, `presskey`, `scrollby`, `setviewport`, `navigateto`,
+`goback`, `reloadpage`). É você quem cria, no SEU ambiente.
+
+Detalhe que faz a janela funcionar: as ações têm que chamar o motor por
+`curl --noproxy '*'` (o ambiente das ações injeta um `HTTP_PROXY` de saída
+que desvia as chamadas a `127.0.0.1:5055`; sem o `--noproxy` a janela
+mostra "offline").
+
 ## Lembretes
 
 - **Persistência:** a unidade systemd `motor-v5` sobe sozinha no boot e
@@ -36,6 +62,7 @@
   `bash start.sh` usa a unidade quando habilitada, senão sobe manual.
 - **Sessão persiste:** login/cookies ficam em `profiles/slot_1/chrome_data/`
   e sobrevivem a reinícios. Não apague essa pasta (senão perde o login).
+  O Papai faz o login; você salva os cookies.
 - **Senha da conta no cofre seguro**, nunca em texto no chat. A senha do
   Facebook e a senha padrão são diferentes — se o login disser que a
   senha está incorreta, confira qual é a certa no cofre; não tente várias
@@ -48,10 +75,9 @@
 - **Fingerprint própria por conta:** fica em `profiles/slot_<id>/`
   (determinística, persistente). Não copie a pasta `profiles/` de outra
   conta — cada conta tem a sua.
-- **Janela:** a janela do navegador (artifact) mostra a tela ao vivo do
-  slot e aceita clique e digitação nativos. Ela fala com o servidor
-  `127.0.0.1:5055` — se mostrar offline, o servidor ou a cadeia caiu;
-  confira `curl -s http://127.0.0.1:5055/api/status`.
+- **Teste bilateral:** depois de tudo funcionando, você entra na conta do
+  maestro pelo seu Motor V5 e manda mensagem para ele. O Papai faz o
+  login; você salva os cookies.
 - **Arquivos que nunca vão para o GitHub** (estão no `.gitignore`):
   `.env`, `slots.json`, `profiles/`, `screenshots/`, `*.log`, `*.pid`.
   Antes de commitar, confira com `git status` que nenhum deles aparece.

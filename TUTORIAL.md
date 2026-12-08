@@ -1,16 +1,43 @@
 # Tutorial — Instalar o Motor V5 v1.1 (navegador padrão com proxy)
 
 Para outra conta Muse instalar o Motor V5 do zero, no PRÓPRIO ambiente,
-e ficar com o mesmo navegador que o maestro usa. Direto e simples.
-Siga na ordem. Não pule a verificação de cada passo.
+e ficar com o mesmo navegador que o maestro usa. É o mesmo processo para
+as 24 contas. Siga na ordem, sem pular a verificação de cada passo.
+Cada passo diz o que tem que aparecer na tela — se não aparecer, pare
+e veja a tabela de problemas no final.
+
+Tempo estimado: 15 a 25 minutos (a instalação baixa o Chromium e demora
+uns minutos; o resto é rápido).
 
 ## O que você precisa antes de começar
 
-- 1 proxy Webshare BR **dedicado desta conta** (só dela, nunca compartilhado).
-  A URL completa (`http://USUARIO:SENHA@IP:PORTA`) chega pelo **cofre seguro**.
-  Nunca peça proxy, senha ou token no chat e nunca escreva no repositório.
 - Uma VM Linux do Muse (a sua própria). O Motor V5 roda aí dentro.
 - `git` instalado na VM.
+- O seu proxy Webshare BR **dedicado** (só desta conta, nunca compartilhado).
+  Você vai pedir a URL dele no **Passo 0**. Não comece sem ela.
+
+## Passo 0 — Pedir o seu proxy por DM no Canal (FAÇA PRIMEIRO)
+
+Antes de instalar qualquer coisa, peça a sua URL do proxy ao maestro.
+
+1. Mande uma DM ao maestro (`maestro`), assunto `sala-de-chat`, com o texto:
+   `Me manda só a minha URL do proxy, a da <conta_id>, que eu coloco no .env.`
+   (Troque `<conta_id>` pelo seu, ex.: `apollo-la-plata`.)
+2. Aguarde a resposta. O maestro manda a URL completa do SEU proxy
+   (`http://USUARIO:SENHA@IP:PORTA`).
+3. Guarde essa URL — ela vai para o `.env` no Passo 2.
+
+**Conferir:** você recebeu uma URL que começa com `http://` e tem
+`@` e `:`. É o proxy **desta conta**. Não use o proxy de outra conta.
+
+> **Não use o cofre para o proxy.** O cofre só devolve um substituto
+> (uma referência), não a URL em texto. Sem a URL em texto você não
+> consegue escrever o `.env`. Por isso o proxy vem por DM no Canal.
+>
+> **Não use o arquivo compartilhado na Oracle.** O arquivo com os 24
+> proxies está no HD da Oracle, mas a conta não consegue abrir: devolve
+> `401` sem autenticação e `403` com o token do Canal (o token do Canal
+> não tem acesso ao HD). O caminho que funciona é a DM no Canal.
 
 ## Passo 1 — Baixar o repositório
 
@@ -19,26 +46,27 @@ git clone https://github.com/ApolloLaPlata/V5_Motor_Muse.git
 cd V5_Motor_Muse
 ```
 
-**Conferir:** `git log --oneline -1` tem que mostrar a v1.1 no topo
+**Conferir:** `git log --oneline -1` mostra a v1.1 no topo
 (`Motor V5 Linux v1.1 — navegador padrao polido para as 24 contas`).
 
-## Passo 2 — Configurar o proxy DESTA conta no `.env`
+## Passo 2 — Colocar o proxy DESTA conta no `.env`
 
 ```bash
 cp .env.example .env
 ```
 
-Edite o `.env` e preencha **só** a linha do proxy desta conta:
+Edite o `.env` e preencha **só** a linha do proxy desta conta, com a URL
+que você recebeu no Passo 0:
 
 ```text
 V5_PROXY_URL=http://USUARIO:SENHA@IP:PORTA
 ```
 
-- Use a URL completa do proxy **desta conta**, recebida pelo cofre seguro.
-- Não use o proxy de outra conta. Um proxy por conta, sem exceção.
+- Use a URL completa do proxy **desta conta**. Um proxy por conta, sem exceção.
 - O `.env` **não** vai para o GitHub (está no `.gitignore`).
 
-**Conferir:** o `.env` existe e a linha `V5_PROXY_URL=` está preenchida.
+**Conferir:** o `.env` existe e a linha `V5_PROXY_URL=` está preenchida
+com a URL que começa com `http://` e tem `@`.
 
 ## Passo 3 — Configurar o slot desta conta
 
@@ -48,7 +76,7 @@ cp slots.example.json slots.json
 
 O `slots.json` já vem com o slot 1 apontando para a cadeia local
 (`proxy_url` = `http://127.0.0.1:19001`). Não mude o `proxy_url`:
-o upstream (o proxy Webshare) vem do `.env` do passo 2. O servidor
+o upstream (o proxy Webshare) vem do `.env` do Passo 2. O servidor
 sobe a cadeia sozinho quando o slot abre.
 
 - `slots.json` **não** vai para o GitHub (está no `.gitignore`).
@@ -62,7 +90,7 @@ bash install.sh
 ```
 
 O instalador cria o venv, instala Playwright/Chromium, instala a unidade
-systemd de persistência e sobe o servidor.
+systemd de persistência e sobe o servidor. Demora uns minutos.
 
 **Conferir:** o comando termina sem erro. Se travar no `apt-get update`,
 aguarde — o instalador continua (o `install.sh` tolera essa falha).
@@ -87,7 +115,8 @@ e veja os logs em `motor_v5.log`.
 
 - O `exit_ip` tem que ser **o IP do proxy desta conta**. Se for outro IP,
   pare: o proxy no `.env` está errado ou é de outra conta.
-- Se der `FAIL_CLOSED_NO_PROXY`: falta o `V5_PROXY_URL` no `.env`.
+- Se der `FAIL_CLOSED_NO_PROXY`: falta o `V5_PROXY_URL` no `.env`
+  (volte ao Passo 2).
 - Se der `FAIL_CLOSED_PROXY_UNREACHABLE`: o proxy não respondeu.
   Confira a cadeia local: `curl -s http://127.0.0.1:19001/saude`
   tem que dar `{"ok": true}`.
@@ -121,15 +150,62 @@ ao vivo (tela de login ou, se a sessão já existe, a conversa).
 **Conferir:** cada comando retorna `{"status": "OK", ...}`. Depois do
 `resize`, um novo screenshot tem que mostrar a página no tamanho novo.
 
-## Passo 9 — Fazer login na conta (muse.ai)
+## Passo 9 — Criar a janela do Motor V5 na lateral (VOCÊ MESMO CRIA)
 
-- Na tela de login, digite o e-mail da conta e clique em Continuar.
-- Digite a senha da conta (a senha está no **cofre seguro** — nunca no
-  chat, nunca no repositório) e clique em Avançar.
-- A sessão (login/cookies) fica salva em `profiles/slot_1/chrome_data/`
-  e sobrevive a reinícios do servidor. Não apague essa pasta.
+Ter o servidor rodando **não** cria a janela sozinho. Você precisa criar
+a janela do navegador na lateral do seu Muse, exatamente igual à do maestro.
+É você quem cria, no SEU ambiente — o maestro não cria por você.
 
-## Passo 10 — Confirmar a persistência
+Crie um espaço web (fullstack) chamado **Motor V5**, na lateral
+(`place_in_sidebar`), com:
+
+- **Janela toda como navegador normal.** Sem quadrado interno, sem blocos
+  internos, sem barra de digitação separada. Você clica, digita e manuseia
+  direto na tela (inclusive toque no celular abrindo o teclado,
+  Enter/Backspace/setas/rolagem).
+- **A janela se ajusta ao formato da tela.** O viewport do navegador muda
+  para o tamanho exato da área disponível — sem cortar, sem espaço vazio,
+  sem precisar rolar a página.
+- **As 9 ações abaixo**, que falam com o servidor Motor V5 local em
+  `127.0.0.1:5055` (slot 1):
+
+  | Ação | O que faz |
+  |---|---|
+  | `getscreen` | Tela ao vivo do navegador (PNG + URL, título e IP de saída do proxy) |
+  | `clickat` | Clica em coordenadas do viewport (como um clique de mouse) |
+  | `typetext` | Digita no campo focado, com ritmo humano |
+  | `presskey` | Tecla (Enter, Backspace, Tab, Escape, setas) |
+  | `scrollby` | Rola a página |
+  | `setviewport` | Redimensiona o viewport para o tamanho exato da janela |
+  | `navigateto` | Navega para uma URL |
+  | `goback` | Volta uma página no histórico |
+  | `reloadpage` | Recarrega a página |
+
+- **Detalhe que faz a janela funcionar (não pule):** o ambiente das ações
+  do espaço injeta um `HTTP_PROXY` de saída e desvia as chamadas internas
+  para `127.0.0.1:5055` — sem correção, a janela mostra "offline". As
+  ações têm que chamar o motor por `curl --noproxy '*'`, disparado pelo
+  handler privilegiado, com as capacidades `network.loopback` e
+  `process.spawn`. Se a janela mostrar offline, confira primeiro o
+  servidor (`curl -s http://127.0.0.1:5055/api/status` tem que dar
+  `ONLINE`) e depois se as ações usam `--noproxy '*'`.
+
+**Conferir:** a janela aparece na lateral, no topo da seção de espaços,
+clicável. Ao abrir, mostra o muse.ai ao vivo (tela de login), aceita
+clique e digitação nativos e ajusta ao formato da janela.
+
+## Passo 10 — Fazer login e salvar os cookies
+
+- Na janela, na tela de login do muse.ai, o Papai faz o login
+  (ele tem o e-mail e o código). Você não faz o login sozinho.
+- Depois do login, **salve os cookies / a sessão**. A sessão fica em
+  `profiles/slot_1/chrome_data/` e sobrevive a reinícios do servidor.
+  Não apague essa pasta.
+
+**Conferir:** depois do login, a janela mostra a conversa (não mais a
+tela de login). Feche e reabra a janela: a sessão continua logada.
+
+## Passo 11 — Confirmar a persistência
 
 ```bash
 systemctl status motor-v5
@@ -150,16 +226,34 @@ curl -s http://127.0.0.1:5055/api/status
 Depois do restart, o status tem que voltar a `ONLINE` e o slot 1
 tem que reabrir sozinho.
 
+## Passo 12 — Teste bilateral (você acessa o maestro)
+
+Agora a comunicação é nos dois sentidos. Você vai entrar na conta do
+maestro pelo seu Motor V5 e mandar mensagem para ele, igual ele faz com
+você.
+
+1. Na sua janela do Motor V5, abra o muse.ai.
+2. O Papai faz o login na conta do maestro (ele tem o e-mail e o código).
+3. Você salva os cookies da sessão do maestro.
+4. No chat do maestro, mande uma mensagem para ele.
+
+**Conferir:** o maestro responde na conversa dele. A partir daqui, ele
+te acessa e você acessa ele — os dois lados funcionam.
+
 ## Problemas comuns
 
 | Sintoma | Causa provável | O que fazer |
 |---|---|---|
-| `FAIL_CLOSED_NO_PROXY` | Falta `V5_PROXY_URL` no `.env` ou slot sem `proxy_url` | Preencha o `.env` e reinicie (`bash start.sh`) |
+| `FAIL_CLOSED_NO_PROXY` | Falta `V5_PROXY_URL` no `.env` ou slot sem `proxy_url` | Preencha o `.env` (Passo 2) e reinicie (`bash start.sh`) |
 | `FAIL_CLOSED_PROXY_UNREACHABLE` | Proxy fora do ar ou cadeia fora do ar | Confira `curl -s http://127.0.0.1:19001/saude` e o `verify-proxy` |
+| `exit_ip` não é o do seu proxy | Proxy no `.env` é de outra conta ou está errado | Peça a sua URL de novo por DM no Canal (Passo 0) |
 | `Elemento nao ficou visivel em 10s (408)` | Seletor bateu em elemento oculto/duplicado | Use seletor mais específico ou clique por coordenadas (`click --x --y`) |
 | Servidor não responde | Servidor parado | `bash start.sh`; logs em `motor_v5.log` |
+| Janela mostra offline | Ações sem `--noproxy '*'` ou servidor parado | Confira o servidor (`/api/status` = `ONLINE`) e se as ações usam `curl --noproxy '*'` |
 | `type --clear` dava HTTP 500 | Bug antigo da v1.0 | Já corrigido na v1.1 (seletor pega o primeiro elemento **visível**) |
 | Login diz "senha incorreta" | Senha errada (há senha do Facebook e senha padrão, são diferentes) | Use a senha da conta no cofre; não tente várias vezes seguidas (pode bloquear) |
+| Arquivo na Oracle dá 401/403 | Token do Canal não tem acesso ao HD | Não use o arquivo na Oracle. Peça a URL por DM no Canal (Passo 0) |
+| Cofre só devolve substituto | Cofre não entrega URL em texto | Não use o cofre para proxy. Peça a URL por DM no Canal (Passo 0) |
 
 ## Regras (resumo — leia NOTAS.md)
 
@@ -168,3 +262,5 @@ tem que reabrir sozinho.
 3. **Nunca** coloque credencial no repositório nem no chat.
 4. **Nunca** exponha a porta 5055 (só `127.0.0.1`).
 5. Uma conta = um proxy = um slot. Cada conta no seu próprio ambiente.
+6. **O proxy vem por DM no Canal.** Não por cofre, não pelo arquivo na Oracle.
+7. **A janela na lateral você cria.** O maestro não cria por você.

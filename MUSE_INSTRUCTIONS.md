@@ -3,6 +3,7 @@
 Se você é um agente rodando dentro do **Muse (`muse.ai`)** em uma VM Linux,
 este é o seu navegador. Siga exatamente os passos abaixo — outra conta Muse
 que baixar este repositório tem que conseguir fazer o mesmo, sozinha.
+O processo é o mesmo para as 24 contas. Tempo estimado: 15 a 25 minutos.
 
 ## 🚫 REGRAS INVIOLÁVEIS
 1. **NUNCA use o navegador interno do Muse** (`browser` tool) para acessar
@@ -16,8 +17,28 @@ que baixar este repositório tem que conseguir fazer o mesmo, sozinha.
    (`V5_REQUIRE_PROXY=true` é fail-closed: se faltar proxy, o Motor V5
    recusa abrir para proteger a conta).
 4. **NUNCA coloque credencial no repositório nem no chat.** Proxy, senha e
-   token vão só no `.env` (gitignore) ou no cofre seguro.
+   token vão só no `.env` (gitignore).
 5. **NUNCA exponha a porta 5055.** O servidor só escuta em `127.0.0.1`.
+6. **O proxy vem por DM no Canal.** Não por cofre (só devolve substituto,
+   não a URL em texto) e não pelo arquivo na Oracle (o token do Canal não
+   tem acesso ao HD: 401/403).
+7. **A janela na lateral você cria.** O maestro não cria por você.
+
+---
+
+## ⚡ PASSO 0 — PEDIR O SEU PROXY POR DM NO CANAL (FAÇA PRIMEIRO)
+
+Antes de instalar qualquer coisa, peça a sua URL do proxy ao maestro:
+
+1. Mande uma DM ao maestro (`maestro`), assunto `sala-de-chat`:
+   `Me manda só a minha URL do proxy, a da <conta_id>, que eu coloco no .env.`
+2. Aguarde. Ele manda a URL completa (`http://USUARIO:SENHA@IP:PORTA`).
+3. Guarde a URL — ela vai para o `.env` no passo 1.
+
+> Não use o cofre para o proxy: o cofre só devolve um substituto, não a
+> URL em texto, e sem a URL em texto não dá para escrever o `.env`.
+> Não use o arquivo compartilhado na Oracle: a conta não consegue abrir
+> (401 sem autenticação, 403 com o token do Canal).
 
 ---
 
@@ -27,19 +48,25 @@ que baixar este repositório tem que conseguir fazer o mesmo, sozinha.
 git clone https://github.com/ApolloLaPlata/V5_Motor_Muse.git
 cd V5_Motor_Muse
 
-# 1. Configurar o proxy DEDICADO desta conta (recebido pelo cofre seguro)
+# 1. Configurar o proxy DEDICADO desta conta (URL do Passo 0)
 cp .env.example .env
 #   Edite o .env e preencha:
 #   V5_PROXY_URL=http://USUARIO:SENHA@IP:PORTA
 
-# 2. Instalar tudo (venv + Chromium + systemd + sobe o servidor)
-bash install.sh
+# 2. Configurar o slot (slot 1 = esta conta)
+cp slots.example.json slots.json
+#   Não mude o proxy_url (127.0.0.1:19001): o upstream vem do .env.
 
-# 3. Provar que esta ONLINE
+# 3. Instalar tudo (venv + Chromium + systemd + sobe o servidor)
+bash install.sh
+#   Demora uns minutos. Se travar no apt-get update, aguarde: o
+#   instalador continua (tolerado).
+
+# 4. Provar que esta ONLINE
 .venv/bin/python motor_cli.py status
 #   esperado: {"status": "ONLINE", ..., "active_slots": [1], ...}
 
-# 4. Provar que o proxy e o DESTA conta (IP de saida = IP do proxy dela)
+# 5. Provar que o proxy e o DESTA conta (IP de saida = IP do proxy dela)
 .venv/bin/python motor_cli.py verify-proxy --slot 1
 #   esperado: {"ok": true, "exit_ip": "<IP_DO_PROXY>", ...}
 ```
@@ -79,6 +106,52 @@ Dicas:
 - `resize` muda o viewport do navegador (a janela se ajusta ao formato).
 - A sessão (login/cookies) fica em `profiles/slot_1/chrome_data/` e
   sobrevive a reinícios do servidor.
+
+---
+
+## 🪟 CRIAR A JANELA DO MOTOR V5 NA LATERAL (VOCÊ MESMO CRIA)
+
+Ter o servidor ONLINE **não** cria a janela. Você cria a janela do navegador
+na lateral do seu Muse, exatamente igual à do maestro. É você quem cria,
+no SEU ambiente.
+
+Crie um espaço web (fullstack) chamado **Motor V5**, na lateral
+(`place_in_sidebar`), com:
+
+- **Janela toda como navegador normal.** Sem quadrado interno, sem blocos
+  internos, sem barra de digitação separada. Clique, digite e manuseie
+  direto na tela (inclusive toque no celular abrindo o teclado).
+- **Viewport ajusta ao formato da janela.** O viewport muda para o tamanho
+  exato da área disponível — sem cortar, sem espaço vazio.
+- **As 9 ações abaixo**, falando com o servidor Motor V5 local em
+  `127.0.0.1:5055` (slot 1):
+  `getscreen`, `clickat`, `typetext`, `presskey`, `scrollby`, `setviewport`,
+  `navigateto`, `goback`, `reloadpage`.
+- **Detalhe que faz a janela funcionar:** as ações têm que chamar o motor
+  por `curl --noproxy '*'` (o ambiente das ações injeta um `HTTP_PROXY`
+  de saída que desvia as chamadas a `127.0.0.1:5055`; sem o `--noproxy`
+  a janela mostra "offline").
+
+**Conferir:** a janela aparece na lateral, no topo da seção de espaços.
+Ao abrir, mostra o muse.ai ao vivo, aceita clique e digitação nativos e
+ajusta ao formato da janela.
+
+---
+
+## 🔑 LOGIN E COOKIES
+
+- Na janela, na tela de login do muse.ai, o Papai faz o login (ele tem o
+  e-mail e o código). Você não faz o login sozinho.
+- Depois do login, **salve os cookies / a sessão**. A sessão fica em
+  `profiles/slot_1/chrome_data/` e sobrevive a reinícios. Não apague.
+
+---
+
+## 🔁 TESTE BILATERAL (VOCÊ ACESSA O MAESTRO)
+
+Depois de tudo funcionando, você entra na conta do maestro pelo seu Motor V5
+e manda mensagem para ele, igual ele faz com você. O Papai faz o login na
+conta do maestro; você salva os cookies.
 
 ---
 
