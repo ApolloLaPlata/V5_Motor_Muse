@@ -93,6 +93,15 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled motor-v5 >/dev/n
   exit $?
 fi
 
+# PID do arquivo pode ser de OUTRO processo: apos troca de VM/reboot o
+# numero e reusado, e matar o grupo dele derrubaria processo alheio.
+# So mata se a linha de comando provar que e o Motor (ou o xvfb-run dele).
+pid_e_motor() {
+  local cmd
+  cmd="$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true)"
+  case "$cmd" in *motor_server.py*|*xvfb-run*motor*) return 0 ;; *) return 1 ;; esac
+}
+
 # -- caminho manual (sem systemd) -----------------------------------------
 # Ja online? Nao reinicia em silencio (outro cliente pode estar usando a
 # janela; reiniciar derrubava o slot dele). MOTOR_V5_RESTART=1 forca.
@@ -105,6 +114,10 @@ if [ "${MOTOR_V5_RESTART:-}" != "1" ] && curl --noproxy '*' -fsS --max-time 2 \
 fi
 if [ -f "motor_v5.pid" ]; then
   OLD_PID="$(cat motor_v5.pid 2>/dev/null || true)"
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && ! pid_e_motor "$OLD_PID"; then
+    echo "AVISO: motor_v5.pid aponta para pid ${OLD_PID}, que nao e o Motor (pid reusado apos reboot/troca de VM); nao vou mata-lo."
+    OLD_PID=""
+  fi
   if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
     # TERM no grupo inteiro (pid pode ser o wrapper xvfb-run; o servidor
     # e filho e precisa do sinal p/ fechar slots/cadeia no shutdown).
@@ -115,6 +128,12 @@ if [ -f "motor_v5.pid" ]; then
     done
     kill -9 -- "-$OLD_PID" 2>/dev/null || true
   fi
+fi
+
+# Preserva o log da execucao anterior: o ">" abaixo truncava e o crash
+# que derrubou o Motor sumia justamente na subida seguinte.
+if [ -s "$DIR/motor_v5.log" ]; then
+  mv -f "$DIR/motor_v5.log" "$DIR/motor_v5.log.1"
 fi
 
 # Chrome headed (MOTOR_V5_HEADLESS=false) sem DISPLAY morre na largada:

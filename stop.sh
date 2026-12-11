@@ -28,6 +28,15 @@ fi
 
 if [ -f "motor_v5.pid" ]; then
   PID="$(cat motor_v5.pid 2>/dev/null || true)"
+  # PID reusado apos reboot/troca de VM pode ser processo alheio: so
+  # mata se a linha de comando provar que e o Motor (ou o xvfb-run dele).
+  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+    CMD="$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || true)"
+    case "$CMD" in
+      *motor_server.py*|*xvfb-run*motor*) ;;
+      *) echo "AVISO: motor_v5.pid aponta para pid ${PID}, que nao e o Motor (pid reusado); nao vou mata-lo."; PID="" ;;
+    esac
+  fi
   if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
     # O pid e do grupo (setsid no start.sh; com xvfb-run o pid e o
     # wrapper e o python e filho): TERM no grupo inteiro para o

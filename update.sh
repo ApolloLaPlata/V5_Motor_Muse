@@ -10,6 +10,10 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 LOG="$DIR/update.log"
+# Rotacao simples: update roda a cada subida e o log so crescia.
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 524288 ]; then
+  mv -f "$LOG" "$LOG.1"
+fi
 
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
