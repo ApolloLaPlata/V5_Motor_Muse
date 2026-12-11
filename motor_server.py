@@ -404,7 +404,7 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
     }
 
 
-def _telemetry_payload(slot_id: int = 1, include_history: bool = True) -> Dict[str, Any]:
+def _telemetry_payload(slot_id: int = 1, include_history: bool = True, since: float = 0) -> Dict[str, Any]:
     _ensure_telemetry_sampler()
     payload: Dict[str, Any] = {
         "status": "OK",
@@ -414,7 +414,7 @@ def _telemetry_payload(slot_id: int = 1, include_history: bool = True) -> Dict[s
         "slot": _slot_telemetry(slot_id),
     }
     if include_history:
-        payload["history"] = list(_MACHINE_HISTORY)
+        payload["history"] = [h for h in _MACHINE_HISTORY if h["t"] > since]
     return payload
 
 
@@ -537,14 +537,19 @@ async def _refresh_slot_state(slot_id: int) -> None:
     try:
         page = _pick_page(info["context"])
         state = await page.evaluate(
-            "() => ({readyState: document.readyState, url: location.href, title: document.title})"
+            "() => ({readyState: document.readyState, url: location.href, "
+            "title: document.title, innerWidth, innerHeight})"
         )
         if isinstance(state, dict):
             tel["loading"] = state.get("readyState") != "complete"
             tel["url"] = state.get("url") or page.url
             tel["title"] = state.get("title")
+            if state.get("innerWidth") and state.get("innerHeight"):
+                tel["viewport"] = {
+                    "width": int(state["innerWidth"]),
+                    "height": int(state["innerHeight"]),
+                }
             _record_history(slot_id, tel["url"])
-        tel["viewport"] = page.viewport_size or tel.get("viewport") or {}
     except Exception:
         pass
 
@@ -696,6 +701,44 @@ async def _goto_verified(page, url: str) -> None:
         pass
 
 
+async def _apply_viewport(slot_id: int, page: Page, width: int, height: int) -> Dict[str, int]:
+    """Aplica o viewport via CDP e confere o innerWidth real.
+
+    page.set_viewport_size() NÃO muda o innerWidth de uma página vinda do
+    Chrome via CDP (undetected-chromedriver): ele só guarda o valor, e a
+    captura sai cortada/desproporcional (caso real 2026-12-11: resize para
+    390x718, innerWidth continuava 1440x792). Emulation.setDeviceMetrics
+    Override muda de verdade; conferimos e devolvemos o tamanho real.
+    """
+    info = _SLOTS.get(slot_id) or {}
+    cdp = info.get("cdp_session")
+    if cdp is None:
+        cdp = await info["context"].new_cdp_session(page)
+        info["cdp_session"] = cdp
+    actual = {"width": width, "height": height}
+    for _ in range(2):
+        await cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": int(width),
+                "height": int(height),
+                "deviceScaleFactor": 1,
+                "mobile": int(width) <= 600,
+            },
+        )
+        await asyncio.sleep(0.05)
+        try:
+            state = await page.evaluate("() => ({w: innerWidth, h: innerHeight})")
+            actual = {"width": int(state["w"]), "height": int(state["h"])}
+        except Exception:
+            break
+        if actual["width"] == int(width) and actual["height"] == int(height):
+            break
+    tel = info.setdefault("telemetry", _new_slot_telemetry(page.url))
+    tel["viewport"] = actual
+    return actual
+
+
 async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "", proxy_mode: Optional[str] = None) -> Dict[str, Any]:
     async with _LOCK:
         existing = _SLOTS.get(slot_id)
@@ -797,8 +840,7 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         # viewport da fingerprint para a captura e o mapeamento de clique
         # terem dimensoes reais desde a abertura.
         try:
-            await page.set_viewport_size(fp["viewport"])
-            _SLOTS[slot_id]["telemetry"]["viewport"] = fp["viewport"]
+            await _apply_viewport(slot_id, page, fp["viewport"]["width"], fp["viewport"]["height"])
         except Exception:
             pass
         if url and url != "about:blank":
@@ -877,10 +919,15 @@ async def api_status(accountId: int = Query(1)):
 
 
 @app.get("/api/telemetry")
-async def api_telemetry(accountId: int = Query(1)):
-    """CPU/memória reais da VM (histórico de 3 min, 1 amostra/s) + slot."""
+async def api_telemetry(accountId: int = Query(1), since: float = Query(0)):
+    """CPU/memória reais da VM (histórico de 3 min, 1 amostra/s) + slot.
+
+    Com `since` (timestamp da última amostra que o cliente já tem), o
+    histórico volta só com as amostras novas — a janela não baixa os
+    180 pontos de novo a cada segundo.
+    """
     await _refresh_slot_state(accountId)
-    return _telemetry_payload(accountId, include_history=True)
+    return _telemetry_payload(accountId, include_history=True, since=since)
 
 
 @app.on_event("startup")
@@ -1218,11 +1265,15 @@ async def api_resize(req: ResizeReq):
     page = _pick_page(_SLOTS[req.accountId]["context"])
     w = max(240, min(2560, int(req.width)))
     h = max(240, min(1600, int(req.height)))
-    await page.set_viewport_size({"width": w, "height": h})
-    info = _SLOTS.get(req.accountId)
-    if info:
-        info.setdefault("telemetry", _new_slot_telemetry())["viewport"] = {"width": w, "height": h}
-    return {"status": "OK", "accountId": req.accountId, "width": w, "height": h}
+    actual = await _apply_viewport(req.accountId, page, w, h)
+    return {
+        "status": "OK",
+        "accountId": req.accountId,
+        "width": actual["width"],
+        "height": actual["height"],
+        "requested_width": w,
+        "requested_height": h,
+    }
 
 
 def _jpeg_dimensions(raw: bytes) -> Dict[str, int]:
@@ -1248,10 +1299,10 @@ def _jpeg_dimensions(raw: bytes) -> Dict[str, int]:
 
 
 async def _capture_jpeg(accountId: int, page: Page, quality: int, scale: float) -> bytes:
-    if abs(scale - 1.0) < 0.01:
-        return await _screenshot_with_retry(page, type="jpeg", quality=quality)
     info = _SLOTS[accountId]
-    vp = page.viewport_size or (info.get("telemetry") or {}).get("viewport") or {}
+    # Viewport real (innerWidth conferido), nunca o valor guardado pelo
+    # Playwright — com clip errado a captura sai cortada.
+    vp = (info.get("telemetry") or {}).get("viewport") or page.viewport_size or {}
     width = int(vp.get("width") or 0)
     height = int(vp.get("height") or 0)
     if width <= 0 or height <= 0:
@@ -1293,6 +1344,7 @@ async def api_screenshot_b64(
     # JPEG adaptativo: a janela pede qualidade/escala menores durante
     # interação e maiores parada. Se o frame for idêntico ao que o cliente
     # já tem (hash), devolve unchanged sem reenviar o base64 inteiro.
+    await _refresh_slot_state(accountId)
     started = time.perf_counter()
     raw = await _capture_jpeg(accountId, page, quality, scale)
     capture_ms = round((time.perf_counter() - started) * 1000.0, 1)
@@ -1309,14 +1361,8 @@ async def api_screenshot_b64(
     tel["last_frame_at"] = round(now, 3)
     tel["last_frame_hash"] = frame_hash
     tel["url"] = page.url
-    vp = page.viewport_size or tel.get("viewport") or {"width": 0, "height": 0}
-    tel["viewport"] = vp
-    try:
-        tel["title"] = await page.title()
-    except Exception:
-        pass
+    vp = tel.get("viewport") or {"width": 0, "height": 0}
     dims = _jpeg_dimensions(raw)
-    await _refresh_slot_state(accountId)
     return {
         "status": "OK",
         "url": page.url,
