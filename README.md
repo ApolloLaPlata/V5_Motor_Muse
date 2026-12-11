@@ -97,6 +97,8 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 - `regras_proxy.py` — anti-rotação, freio 403/429/checkpoint, quarentena, jitter.
 - `quarentena_proxies.json` — proxies queimados (nunca em social).
 - `test_regras_proxy.py` — testes sem rede das regras (unittest).
+- `test_motor_cli_set_proxy.py` — trava anti-rotação do `set-proxy` (CLI isolado).
+- `test_start_espera.sh` — espera de subida com polling/timeout honesto.
 - `motor_cli.py` — CLI (`status, set-proxy, verify-proxy, open, navigate,
   click, type, key, scroll, resize, upload, eval, screenshot, cookies, close`).
 - `slots.json` — configuracao dos slots (gitignore; copiar de
@@ -167,7 +169,13 @@ fail-closed, timezone casando com a cidade do proxy. Implementado em
   proxy, nunca troca de IP para contornar bloqueio/captcha. Override com
   host:porta diferente do configurado é recusado (`ANTI_ROTACAO_PROXY`);
   `MOTOR_V5_PERMITIR_TROCA_PROXY=1` é só para setup de conta nova.
-  Proxy reserva só nasce com conta nova.
+  Proxy reserva só nasce com conta nova. A mesma trava vale no CLI:
+  `motor_cli.py set-proxy` em slot já configurado com host:porta diferente
+  é erro (`ANTI_ROTACAO_PROXY`, exit 2, nada alterado); liberação só
+  explícita com `--forcar-troca --motivo "..."` + confirmação digitada
+  `TROCAR-<slot>`, registrada em `trocas_proxy.log` (host:porta apenas,
+  sem credencial). Proxy de outro slot ou em quarentena é recusado sempre,
+  nem forçando. Mesmo host:porta (credencial atualizada) é permitido.
 - **Freio em bloqueio:** HTTP 403, checkpoint ou captcha congelam o slot
   até liberação manual; HTTP 429 = backoff de horas (padrão 4h,
   `MOTOR_V5_FREIO_429_HORAS`). Estado persistido em
@@ -230,7 +238,12 @@ fail-closed, timezone casando com a cidade do proxy. Implementado em
   elemento visível (a página pode ter duplicata oculta). Use um seletor
   mais específico ou coordenadas (`click --x --y`).
 - Servidor não responde — `bash start.sh` (sobe via systemd se instalado,
-  senão manual). Logs em `motor_v5.log`.
+  senão manual). Logs em `motor_v5.log`. A subida pode demorar: o autostart
+  do slot roda no startup e o `/api/status` só responde depois dele, então
+  `start.sh`/`install.sh` esperam com polling (`MOTOR_V5_START_TIMEOUT` /
+  `MOTOR_V5_INSTALL_TIMEOUT`, padrão 180s cada) e só declaram falha com o
+  tempo esperado dito na mensagem. Reinstalação/teste sem mexer em deps nem
+  systemd: `MOTOR_V5_SKIP_DEPS=1 MOTOR_V5_SKIP_SYSTEMD=1 bash install.sh`.
 - Janela mostra offline — as ações precisam usar `curl --noproxy '*'`
   para falar com `127.0.0.1:5055`. Confira o servidor (`/api/status`).
 - `systemctl status motor-v5` — estado da unidade de persistência.

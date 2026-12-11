@@ -279,7 +279,13 @@ fail-closed, timezone casando com a cidade do proxy. Implementado em
   proxy, nunca troca de IP para contornar bloqueio/captcha. Override com
   host:porta diferente do configurado é recusado (`ANTI_ROTACAO_PROXY`);
   `MOTOR_V5_PERMITIR_TROCA_PROXY=1` é só para setup de conta nova.
-  Proxy reserva só nasce com conta nova.
+  Proxy reserva só nasce com conta nova. A mesma trava vale no CLI:
+  `motor_cli.py set-proxy` em slot já configurado com host:porta diferente
+  é erro (`ANTI_ROTACAO_PROXY`, exit 2, nada alterado); liberação só
+  explícita com `--forcar-troca --motivo "..."` + confirmação digitada
+  `TROCAR-<slot>`, registrada em `trocas_proxy.log` (host:porta apenas,
+  sem credencial). Proxy de outro slot ou em quarentena é recusado sempre,
+  nem forçando. Mesmo host:porta (credencial atualizada) é permitido.
 - **Freio em bloqueio:** HTTP 403, checkpoint ou captcha congelam o slot
   até liberação manual; HTTP 429 = backoff de horas (padrão 4h,
   `MOTOR_V5_FREIO_429_HORAS`). Estado persistido em

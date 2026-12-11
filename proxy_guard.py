@@ -25,13 +25,15 @@ import httpx
 from regras_proxy import proxy_em_quarentena, validar_sem_rotacao
 
 BASE_DIR = Path(__file__).resolve().parent
-SLOTS_FILE = BASE_DIR / "slots.json"
+# MOTOR_V5_SLOTS_FILE permite testar o CLI num slots.json isolado (tmp),
+# sem tocar na configuracao real da conta.
+SLOTS_FILE = Path(os.environ.get("MOTOR_V5_SLOTS_FILE") or (BASE_DIR / "slots.json"))
 _FORWARDERS: Dict[int, "LocalProxyForwarder"] = {}
 _FWD_LOCK = threading.Lock()
 
 
-def load_slots() -> Dict[str, Dict[str, Any]]:
-    """Load slot definitions from slots.json and V5_PROXY_URL fallback."""
+def _load_slots_file() -> Dict[str, Dict[str, Any]]:
+    """So o que esta gravado em slots.json (sem fallback de ambiente)."""
     slots: Dict[str, Dict[str, Any]] = {}
     if SLOTS_FILE.exists():
         try:
@@ -42,6 +44,12 @@ def load_slots() -> Dict[str, Dict[str, Any]]:
                         slots[str(k)] = dict(v)
         except Exception:
             pass
+    return slots
+
+
+def load_slots() -> Dict[str, Dict[str, Any]]:
+    """Load slot definitions from slots.json and V5_PROXY_URL fallback."""
+    slots = _load_slots_file()
 
     env_proxy = (os.environ.get("V5_PROXY_URL") or "").strip()
     if "1" not in slots and env_proxy:
@@ -56,9 +64,14 @@ def load_slots() -> Dict[str, Dict[str, Any]]:
 
 
 def save_slot_config(slot_id: int, config: Dict[str, Any]) -> Dict[str, Any]:
-    """Persist a slot configuration in slots.json."""
-    slots = load_slots()
+    """Persist a slot configuration in slots.json.
+
+    Grava a partir do arquivo puro: o fallback V5_PROXY_URL (slot 1 via
+    .env) nao e materializado em slots.json ao salvar outro slot.
+    """
+    slots = _load_slots_file()
     slots[str(int(slot_id))] = config
+    SLOTS_FILE.parent.mkdir(parents=True, exist_ok=True)
     SLOTS_FILE.write_text(json.dumps(slots, indent=2, ensure_ascii=False), encoding="utf-8")
     return config
 
@@ -67,7 +80,8 @@ def parse_proxy_url(proxy_url: str) -> Dict[str, Any]:
     """Parse http://user:pass@host:port into structured fields."""
     u = urlparse((proxy_url or "").strip())
     if u.scheme not in ("http", "https", "socks5") or not u.hostname or not u.port:
-        raise ValueError(f"Proxy URL invalida: {proxy_url!r}")
+        # Nunca ecoar a URL: ela carrega usuario:senha do proxy.
+        raise ValueError("Proxy URL invalida (esperado http://USUARIO:SENHA@IP:PORTA)")
     return {
         "scheme": u.scheme,
         "host": u.hostname,
