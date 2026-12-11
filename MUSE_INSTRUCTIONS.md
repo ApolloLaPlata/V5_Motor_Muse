@@ -126,10 +126,15 @@ Crie um espaço web (fullstack) chamado **Motor V5**, na lateral
   vazio. Isso é automático: a janela mede a área ao abrir e toda vez
   que muda de tamanho, e chama `setviewport` com o tamanho exato,
   sozinha. Se a janela não ocupa a tela toda, está errado.
-- **As 9 ações abaixo**, falando com o servidor Motor V5 local em
+- **As ações abaixo**, falando com o servidor Motor V5 local em
   `127.0.0.1:5055` (slot 1):
-  `getscreen`, `clickat`, `typetext`, `presskey`, `scrollby`, `setviewport`,
-  `navigateto`, `goback`, `reloadpage`.
+  `getscreen`, `gettelemetry`, `clickat`, `typetext`, `presskey`, `scrollby`,
+  `setviewport`, `navigateto`, `goback`, `goforward`, `reloadpage`.
+  Telemetria ao vivo na barra: CPU/memória reais da VM com sparkline
+  (`GET /api/telemetry`, /proc, 1 amostra/s, histórico de 3 min), conta,
+  IP de saída, proxy fail-closed, resolução, fps, latência e frame.
+  Captura adaptativa: `screenshot_b64` aceita `quality`, `scale` e
+  `known_hash` (dedup sem reenviar base64).
 - **Detalhe que faz a janela funcionar:** as ações têm que chamar o motor
   por `curl --noproxy '*'` (o ambiente das ações injeta um `HTTP_PROXY`
   de saída que desvia as chamadas a `127.0.0.1:5055`; sem o `--noproxy`

@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import random
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -29,11 +31,48 @@ from pydantic import BaseModel
 _UC_CDP_PORT_BASE = int(os.environ.get("MOTOR_V5_UC_CDP_PORT_BASE", "9220"))
 
 
+def _sanitize_bloated_preferences(chrome_dir: Path) -> None:
+    """Remove manifesto de extensão inchado que trava a abertura do Chrome.
+
+    Caso real (slot 1, 2026-12-11): Preferences com 1,2 GB, quase tudo no
+    manifesto da extensão Google Docs off-line; o Chrome não criava sessão
+    (renderer disconnected) e a VM pesava. A extensão padrão é recriada
+    pelo Chrome; cookies/sessão ficam em arquivos próprios e não são
+    tocados. Só age acima de 20 MB e só remove entradas de extensão cujo
+    manifesto serializado passa de 1 MB.
+    """
+    prefs = chrome_dir / "Default" / "Preferences"
+    try:
+        if not prefs.exists() or prefs.stat().st_size < 20 * 1024 * 1024:
+            return
+        data = json.loads(prefs.read_text(encoding="utf-8", errors="replace"))
+        settings = ((data.get("extensions") or {}).get("settings") or {})
+        removed = []
+        for ext_id, entry in list(settings.items()):
+            manifest = entry.get("manifest") if isinstance(entry, dict) else None
+            if manifest is not None and len(json.dumps(manifest)) > 1024 * 1024:
+                removed.append(ext_id)
+                del settings[ext_id]
+        if not removed:
+            return
+        tmp = prefs.with_suffix(".tmp-motor-v5")
+        tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(prefs)
+        print(
+            f"[motor-v5] Preferences inchado saneado: removidas {len(removed)} "
+            "extensões com manifesto gigante (Chrome recria as padrão).",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[motor-v5] saneamento de Preferences falhou: {exc}", flush=True)
+
+
 def _launch_uc_chrome(slot_id: int, chrome_dir: Path, fp: Dict[str, Any], fwd_url: str, headless: bool):
     """Lança o Chrome real via undetected-chromedriver (síncrono; rodar em thread).
     Retorna (driver, cdp_port). O driver precisa ser guardado para fechar depois."""
     import undetected_chromedriver as uc
 
+    _sanitize_bloated_preferences(chrome_dir)
     cdp_port = _UC_CDP_PORT_BASE + slot_id
     opts = uc.ChromeOptions()
     opts.add_argument("--no-sandbox")
@@ -76,16 +115,29 @@ BASE_DIR = Path(__file__).resolve().parent
 SCREENSHOTS_DIR = BASE_DIR / "screenshots"
 SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Motor V5 Linux (Muse VM)", version="1.0.0")
+app = FastAPI(title="Motor V5 Linux (Muse VM)", version="1.3.0")
 
 _PW: Optional[Playwright] = None
 _SLOTS: Dict[int, Dict[str, Any]] = {}
 _LOCK = asyncio.Lock()
 
+# Telemetria real da VM. O amostrador lê /proc uma vez por segundo e guarda
+# três minutos de histórico para os sparklines da janela. CPU é calculada
+# pelo delta dos contadores de /proc/stat; a primeira amostra, sem delta,
+# sai como null (nunca um número inventado).
+_MACHINE_HISTORY: deque = deque(maxlen=180)
+_MACHINE_PREV_CPU: Optional[Dict[str, int]] = None
+_MACHINE_LATEST: Optional[Dict[str, Any]] = None
+_TELEMETRY_TASK: Optional[asyncio.Task] = None
+
 
 class NavigateReq(BaseModel):
     accountId: int = 1
     url: str
+
+
+class NavActionReq(BaseModel):
+    accountId: int = 1
 
 
 class EvalReq(BaseModel):
@@ -201,6 +253,359 @@ def _sanitize_slot_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _read_cpu_counters() -> Optional[Dict[str, int]]:
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            first = fh.readline().split()
+        if not first or first[0] != "cpu" or len(first) < 5:
+            return None
+        values = [int(v) for v in first[1:]]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        return {"idle": idle, "total": sum(values)}
+    except Exception:
+        return None
+
+
+def _read_memory() -> Dict[str, Optional[float]]:
+    data: Dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                parts = rest.strip().split()
+                if parts and parts[0].isdigit():
+                    data[key] = int(parts[0])  # KiB
+    except Exception:
+        pass
+    total_kib = data.get("MemTotal")
+    available_kib = data.get("MemAvailable", data.get("MemFree"))
+    if not total_kib or available_kib is None:
+        return {
+            "memory_percent": None,
+            "memory_used_mb": None,
+            "memory_total_mb": None,
+            "memory_available_mb": None,
+        }
+    used_kib = max(0, total_kib - available_kib)
+    return {
+        "memory_percent": round(used_kib * 100.0 / total_kib, 1),
+        "memory_used_mb": round(used_kib / 1024.0, 1),
+        "memory_total_mb": round(total_kib / 1024.0, 1),
+        "memory_available_mb": round(available_kib / 1024.0, 1),
+    }
+
+
+def _sample_machine() -> Dict[str, Any]:
+    global _MACHINE_PREV_CPU, _MACHINE_LATEST
+    counters = _read_cpu_counters()
+    cpu_percent: Optional[float] = None
+    if counters is not None:
+        if _MACHINE_PREV_CPU is not None:
+            total_delta = counters["total"] - _MACHINE_PREV_CPU["total"]
+            idle_delta = counters["idle"] - _MACHINE_PREV_CPU["idle"]
+            if total_delta > 0:
+                cpu_percent = round(
+                    max(0.0, min(100.0, (total_delta - idle_delta) * 100.0 / total_delta)), 1
+                )
+        _MACHINE_PREV_CPU = counters
+    load1: Optional[float] = None
+    try:
+        with open("/proc/loadavg", "r", encoding="utf-8") as fh:
+            load1 = round(float(fh.read().split()[0]), 2)
+    except Exception:
+        pass
+    sample = {
+        "t": round(time.time(), 3),
+        "cpu_percent": cpu_percent,
+        **_read_memory(),
+        "load1": load1,
+        "cpu_count": os.cpu_count(),
+    }
+    _MACHINE_LATEST = sample
+    _MACHINE_HISTORY.append(sample)
+    return sample
+
+
+async def _telemetry_sampler() -> None:
+    while True:
+        try:
+            _sample_machine()
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+
+
+def _ensure_telemetry_sampler() -> None:
+    global _TELEMETRY_TASK
+    if _TELEMETRY_TASK is None or _TELEMETRY_TASK.done():
+        if _MACHINE_LATEST is None:
+            _sample_machine()
+        _TELEMETRY_TASK = asyncio.create_task(_telemetry_sampler())
+
+
+def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
+    info = _SLOTS.get(slot_id)
+    cfg = load_slots().get(str(slot_id)) or {}
+    if not info:
+        return {
+            "accountId": slot_id,
+            "account_name": cfg.get("name"),
+            "running": False,
+            "loading": False,
+            "can_go_back": False,
+            "can_go_forward": False,
+        }
+    tel = info.get("telemetry") or {}
+    try:
+        page = _pick_page(info["context"])
+        url = page.url
+        viewport = page.viewport_size or {}
+    except Exception:
+        url = tel.get("url") or ""
+        viewport = tel.get("viewport") or {}
+    shot_times = list(tel.get("screenshot_times") or [])
+    capture_fps: Optional[float] = None
+    if len(shot_times) >= 2 and shot_times[-1] > shot_times[0]:
+        capture_fps = round((len(shot_times) - 1) / (shot_times[-1] - shot_times[0]), 2)
+    history = tel.get("history") or []
+    history_index = int(tel.get("history_index") or 0)
+    return {
+        "accountId": slot_id,
+        "account_name": cfg.get("name"),
+        "running": True,
+        "url": url,
+        "title": tel.get("title"),
+        "exit_ip": info.get("exit_ip"),
+        "proxy_host": info.get("proxy_host"),
+        "proxy_mode": info.get("proxy_mode"),
+        "proxy_state": info.get("proxy_state"),
+        "proxy_verified_at": info.get("proxy_verified_at"),
+        "fail_closed": info.get("proxy_mode") == "proxy",
+        "loading": bool(tel.get("loading")),
+        "can_go_back": history_index > 0,
+        "can_go_forward": history_index < len(history) - 1,
+        "viewport": {
+            "width": int(viewport.get("width") or 0),
+            "height": int(viewport.get("height") or 0),
+        },
+        "uptime_sec": round(time.time() - info["started_at"], 1),
+        "last_navigation_ms": tel.get("last_navigation_ms"),
+        "last_navigation_at": tel.get("last_navigation_at"),
+        "page_response_ms": tel.get("page_response_ms"),
+        "page_load_ms": tel.get("page_load_ms"),
+        "last_error": tel.get("last_error"),
+        "capture_fps": capture_fps,
+        "last_capture_ms": tel.get("last_capture_ms"),
+        "last_frame_bytes": tel.get("last_frame_bytes"),
+        "last_frame_quality": tel.get("last_frame_quality"),
+        "last_frame_scale": tel.get("last_frame_scale"),
+        "last_frame_at": tel.get("last_frame_at"),
+        "last_interaction_at": tel.get("last_interaction_at"),
+    }
+
+
+def _telemetry_payload(slot_id: int = 1, include_history: bool = True) -> Dict[str, Any]:
+    _ensure_telemetry_sampler()
+    payload: Dict[str, Any] = {
+        "status": "OK",
+        "online": True,
+        "sampled_at": (_MACHINE_LATEST or {}).get("t"),
+        "machine": _MACHINE_LATEST,
+        "slot": _slot_telemetry(slot_id),
+    }
+    if include_history:
+        payload["history"] = list(_MACHINE_HISTORY)
+    return payload
+
+
+def _new_slot_telemetry(url: str = "") -> Dict[str, Any]:
+    return {
+        "url": url,
+        "title": None,
+        "loading": False,
+        "history": [url] if url else [],
+        "history_index": 0,
+        "last_navigation_ms": None,
+        "last_navigation_at": None,
+        "page_response_ms": None,
+        "page_load_ms": None,
+        "last_error": None,
+        "screenshot_times": deque(maxlen=30),
+        "last_capture_ms": None,
+        "last_frame_bytes": None,
+        "last_frame_quality": None,
+        "last_frame_scale": None,
+        "last_frame_at": None,
+        "last_frame_hash": None,
+        "last_interaction_at": None,
+        "viewport": {},
+    }
+
+
+def _record_history(slot_id: int, url: str) -> None:
+    info = _SLOTS.get(slot_id)
+    if not info or not url:
+        return
+    tel = info.setdefault("telemetry", _new_slot_telemetry())
+    tel["url"] = url
+    history = tel.setdefault("history", [])
+    index = int(tel.get("history_index") or 0)
+    if history and index < len(history) and history[index] == url:
+        return
+    if index > 0 and history[index - 1] == url:
+        tel["history_index"] = index - 1
+        return
+    if index + 1 < len(history) and history[index + 1] == url:
+        tel["history_index"] = index + 1
+        return
+    del history[index + 1 :]
+    history.append(url)
+    tel["history_index"] = len(history) - 1
+
+
+def _mark_interaction(slot_id: int) -> None:
+    info = _SLOTS.get(slot_id)
+    if info:
+        info.setdefault("telemetry", _new_slot_telemetry())["last_interaction_at"] = round(
+            time.time(), 3
+        )
+
+
+def _attach_page_telemetry(slot_id: int, page: Page) -> None:
+    def on_navigated(frame) -> None:
+        try:
+            if frame == page.main_frame:
+                info = _SLOTS.get(slot_id)
+                if info:
+                    info.setdefault("telemetry", _new_slot_telemetry())["loading"] = True
+                _record_history(slot_id, frame.url)
+        except Exception:
+            pass
+
+    def on_loaded(_page=None) -> None:
+        info = _SLOTS.get(slot_id)
+        if info:
+            info.setdefault("telemetry", _new_slot_telemetry())["loading"] = False
+
+    page.on("framenavigated", on_navigated)
+    page.on("domcontentloaded", on_loaded)
+    page.on("load", on_loaded)
+
+
+async def _record_page_timing(slot_id: int, page: Page) -> None:
+    info = _SLOTS.get(slot_id)
+    if not info:
+        return
+    tel = info.setdefault("telemetry", _new_slot_telemetry())
+    try:
+        timing = await page.evaluate(
+            """() => {
+              const nav = performance.getEntriesByType('navigation')[0];
+              if (!nav) return null;
+              return {
+                response_ms: nav.responseStart > 0 ? Math.round(nav.responseStart) : null,
+                load_ms: nav.domContentLoadedEventEnd > 0
+                  ? Math.round(nav.domContentLoadedEventEnd) : null
+              };
+            }"""
+        )
+        if isinstance(timing, dict):
+            tel["page_response_ms"] = timing.get("response_ms")
+            tel["page_load_ms"] = timing.get("load_ms")
+    except Exception:
+        tel["page_response_ms"] = None
+        tel["page_load_ms"] = None
+    try:
+        tel["title"] = await page.title()
+    except Exception:
+        pass
+    tel["url"] = page.url
+    tel["viewport"] = page.viewport_size or {}
+    _record_history(slot_id, page.url)
+
+
+async def _refresh_slot_state(slot_id: int) -> None:
+    """Confere readyState/URL/título reais antes de servir telemetria.
+
+    Páginas SPA disparam framenavigated em pushState sem um novo evento
+    load; sem esta conferência o indicador ficaria 'carregando' para sempre.
+    """
+    info = _SLOTS.get(slot_id)
+    if not info:
+        return
+    tel = info.setdefault("telemetry", _new_slot_telemetry())
+    try:
+        page = _pick_page(info["context"])
+        state = await page.evaluate(
+            "() => ({readyState: document.readyState, url: location.href, title: document.title})"
+        )
+        if isinstance(state, dict):
+            tel["loading"] = state.get("readyState") != "complete"
+            tel["url"] = state.get("url") or page.url
+            tel["title"] = state.get("title")
+            _record_history(slot_id, tel["url"])
+        tel["viewport"] = page.viewport_size or tel.get("viewport") or {}
+    except Exception:
+        pass
+
+
+async def _navigate_timed(slot_id: int, page: Page, action: str, url: str = "") -> Dict[str, Any]:
+    info = _SLOTS.get(slot_id)
+    tel = info.setdefault("telemetry", _new_slot_telemetry()) if info else _new_slot_telemetry()
+    tel["loading"] = True
+    tel["last_error"] = None
+    started = time.perf_counter()
+    moved = True
+    before_url = page.url
+    try:
+        if action == "goto":
+            await _goto_verified(page, url)
+        elif action == "back":
+            moved = await page.go_back(wait_until="commit", timeout=15000) is not None
+            if moved:
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+        elif action == "forward":
+            moved = await page.go_forward(wait_until="commit", timeout=15000) is not None
+            if moved:
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+        elif action == "reload":
+            await page.reload(wait_until="commit", timeout=15000)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+        else:
+            raise ValueError(f"acao de navegacao desconhecida: {action}")
+    except Exception as exc:
+        tel["last_error"] = str(exc)[:300]
+        raise
+    finally:
+        tel["last_navigation_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        tel["last_navigation_at"] = round(time.time(), 3)
+        tel["loading"] = False
+    await _record_page_timing(slot_id, page)
+    if action in ("back", "forward"):
+        # go_back/go_forward com wait_until=commit podem devolver None em
+        # navegação same-document mesmo tendo mudado a URL.
+        moved = moved or page.url != before_url
+    return {
+        "status": "OK",
+        "accountId": slot_id,
+        "action": action,
+        "moved": moved,
+        "url": page.url,
+        "title": tel.get("title"),
+        "navigation_ms": tel.get("last_navigation_ms"),
+        "telemetry": _telemetry_payload(slot_id, include_history=False),
+    }
+
+
 _CHAINS: Dict[int, subprocess.Popen] = {}
 
 
@@ -296,8 +701,12 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         existing = _SLOTS.get(slot_id)
         if existing:
             page = _pick_page(existing["context"])
+            existing.setdefault("telemetry", _new_slot_telemetry(page.url))
+            if not existing.get("telemetry_attached"):
+                _attach_page_telemetry(slot_id, page)
+                existing["telemetry_attached"] = True
             if url and url != "about:blank":
-                await _goto_verified(page, url)
+                await _navigate_timed(slot_id, page, "goto", url)
             return {
                 "status": "OK",
                 "accountId": slot_id,
@@ -305,6 +714,7 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
                 "url": page.url,
                 "exit_ip": existing["exit_ip"],
                 "fingerprint": existing["fingerprint"],
+                "telemetry": _telemetry_payload(slot_id, include_history=False),
             }
 
         proxy_info = resolve_slot_proxy(slot_id, override_proxy_url=proxy_url, proxy_mode=proxy_mode)
@@ -313,9 +723,13 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         _ensure_chain(slot_id, proxy_info["url"])
         exit_ip = "DIRECT"
         fwd_url = ""
+        proxy_state = "direct"
+        proxy_verified_at = None
         if proxy_info["proxy_mode"] == "proxy":
             chk = await asyncio.to_thread(verify_proxy_exit, proxy_info["url"], proxy_info["expected_ip"], 12.0)
             exit_ip = chk["exit_ip"]
+            proxy_state = "verified_on_open"
+            proxy_verified_at = round(time.time(), 3)
             _, fwd_url = ensure_local_forwarder(slot_id, proxy_info)
 
         slots_cfg = load_slots()
@@ -362,9 +776,6 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         # WebGL, ruído de canvas) para manter a fingerprint do slot.
         await ctx.add_init_script(build_stealth_init_script(fp))
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-        if url and url != "about:blank":
-            await _goto_verified(page, url)
-
         _SLOTS[slot_id] = {
             "accountId": slot_id,
             "context": ctx,
@@ -372,9 +783,26 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             "uc_driver": uc_driver,
             "exit_ip": exit_ip,
             "proxy_host": f"{proxy_info['host']}:{proxy_info['port']}" if proxy_info.get("host") else "DIRECT",
+            "proxy_mode": proxy_info["proxy_mode"],
+            "proxy_state": proxy_state,
+            "proxy_verified_at": proxy_verified_at,
             "fingerprint": fp,
             "started_at": time.time(),
+            "telemetry": _new_slot_telemetry(page.url),
+            "telemetry_attached": True,
+            "cdp_session": None,
         }
+        _attach_page_telemetry(slot_id, page)
+        # O contexto vindo do CDP pode nao trazer viewport_size; aplica o
+        # viewport da fingerprint para a captura e o mapeamento de clique
+        # terem dimensoes reais desde a abertura.
+        try:
+            await page.set_viewport_size(fp["viewport"])
+            _SLOTS[slot_id]["telemetry"]["viewport"] = fp["viewport"]
+        except Exception:
+            pass
+        if url and url != "about:blank":
+            await _navigate_timed(slot_id, page, "goto", url)
         return {
             "status": "OK",
             "accountId": slot_id,
@@ -382,6 +810,7 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             "exit_ip": exit_ip,
             "proxy_host": _SLOTS[slot_id]["proxy_host"],
             "fingerprint": fp,
+            "telemetry": _telemetry_payload(slot_id, include_history=False),
         }
 
 
@@ -390,6 +819,12 @@ async def _stop_slot(slot_id: int) -> Dict[str, Any]:
         item = _SLOTS.pop(slot_id, None)
         if not item:
             return {"status": "OK", "accountId": slot_id, "was_running": False}
+        try:
+            cdp = item.get("cdp_session")
+            if cdp:
+                await cdp.detach()
+        except Exception:
+            pass
         try:
             await item["context"].close()
         except Exception:
@@ -429,14 +864,23 @@ async def dashboard():
 
 @app.get("/api/status")
 @app.get("/api/fleet/health")
-async def api_status():
+async def api_status(accountId: int = Query(1)):
     return {
         "status": "ONLINE",
         "engine": "Motor V5 Linux (Playwright + Anti-Detect + Fail-Closed Proxy)",
+        "version": app.version,
         "port": int(os.environ.get("MOTOR_V5_PORT", "5055")),
         "active_slots": sorted(_SLOTS.keys()),
         "configured_slots": sorted(int(k) for k in load_slots().keys() if str(k).isdigit()),
+        "telemetry": _telemetry_payload(accountId, include_history=False),
     }
+
+
+@app.get("/api/telemetry")
+async def api_telemetry(accountId: int = Query(1)):
+    """CPU/memória reais da VM (histórico de 3 min, 1 amostra/s) + slot."""
+    await _refresh_slot_state(accountId)
+    return _telemetry_payload(accountId, include_history=True)
 
 
 @app.on_event("startup")
@@ -448,6 +892,7 @@ async def _autostart_slots():
     configurado, falha fechado (log) e o servidor continua no ar.
     Desligar: MOTOR_V5_AUTOSTART_SLOTS= (vazio) no .env.
     """
+    _ensure_telemetry_sampler()
     raw = (os.environ.get("MOTOR_V5_AUTOSTART_SLOTS", "1") or "").strip()
     if not raw:
         return
@@ -477,6 +922,7 @@ async def api_fleet():
             "proxy_host": info["proxy_host"],
             "url": cur_url,
             "uptime_sec": round(time.time() - info["started_at"], 1),
+            "telemetry": _slot_telemetry(sid),
         })
     return {"status": "OK", "slots": slots, "configured": {k: _sanitize_slot_config(v) for k, v in load_slots().items()}}
 
@@ -511,10 +957,37 @@ async def api_stop(id: int = Query(1)):
 @app.post("/api/agent/navigate")
 async def api_navigate(req: NavigateReq):
     if req.accountId not in _SLOTS:
-        await _start_slot(req.accountId, url=req.url)
+        started = await _start_slot(req.accountId, url=req.url)
+        return {**started, "action": "goto", "moved": True}
     page = _pick_page(_SLOTS[req.accountId]["context"])
-    await page.goto(req.url, wait_until="domcontentloaded", timeout=35000)
-    return {"status": "OK", "accountId": req.accountId, "url": page.url, "title": await page.title()}
+    return await _navigate_timed(req.accountId, page, "goto", req.url)
+
+
+async def _nav_action(req: NavActionReq, action: str):
+    if req.accountId not in _SLOTS:
+        raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
+    page = _pick_page(_SLOTS[req.accountId]["context"])
+    try:
+        return await _navigate_timed(req.accountId, page, action)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/api/agent/back")
+async def api_back(req: NavActionReq):
+    return await _nav_action(req, "back")
+
+
+@app.post("/api/agent/forward")
+async def api_forward(req: NavActionReq):
+    return await _nav_action(req, "forward")
+
+
+@app.post("/api/agent/reload")
+async def api_reload(req: NavActionReq):
+    return await _nav_action(req, "reload")
 
 
 @app.post("/api/agent/eval")
@@ -564,6 +1037,7 @@ async def api_click(req: ClickReq):
         await page.mouse.move(tx + random.uniform(-2, 2), ty + random.uniform(-2, 2), steps=random.randint(10, 20))
         await asyncio.sleep(random.uniform(0.05, 0.16))
     await page.mouse.click(tx, ty, button=req.button, click_count=req.click_count)
+    _mark_interaction(req.accountId)
     return {"status": "OK", "x": tx, "y": ty}
 
 
@@ -587,6 +1061,7 @@ async def api_type(req: TypeReq):
             await page.keyboard.press("Backspace")
     delay = random.randint(35, 95) if req.human else 0
     await page.keyboard.type(req.text, delay=delay)
+    _mark_interaction(req.accountId)
     return {"status": "OK", "typed_chars": len(req.text)}
 
 
@@ -644,6 +1119,7 @@ async def api_key(req: KeyReq):
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
     page = _pick_page(_SLOTS[req.accountId]["context"])
     await page.keyboard.press(req.key)
+    _mark_interaction(req.accountId)
     return {"status": "OK", "key": req.key}
 
 
@@ -696,6 +1172,7 @@ async def api_scroll(req: ScrollReq):
     page = _pick_page(_SLOTS[req.accountId]["context"])
     if req.x is None or req.y is None:
         await page.mouse.wheel(req.delta_x, req.delta_y)
+        _mark_interaction(req.accountId)
         return {"status": "OK", "delta_x": req.delta_x, "delta_y": req.delta_y}
 
     # Com posicao, a roda e aplicada onde o dedo/mouse esta: primeiro move o
@@ -730,6 +1207,7 @@ async def api_scroll(req: ScrollReq):
             await page.evaluate(fb)
         except Exception:
             pass
+    _mark_interaction(req.accountId)
     return {"status": "OK", "delta_x": req.delta_x, "delta_y": req.delta_y}
 
 
@@ -741,30 +1219,125 @@ async def api_resize(req: ResizeReq):
     w = max(240, min(2560, int(req.width)))
     h = max(240, min(1600, int(req.height)))
     await page.set_viewport_size({"width": w, "height": h})
+    info = _SLOTS.get(req.accountId)
+    if info:
+        info.setdefault("telemetry", _new_slot_telemetry())["viewport"] = {"width": w, "height": h}
     return {"status": "OK", "accountId": req.accountId, "width": w, "height": h}
 
 
+def _jpeg_dimensions(raw: bytes) -> Dict[str, int]:
+    """Lê largura/altura do cabeçalho JPEG (dimensão real do frame)."""
+    i = 2
+    while i + 9 < len(raw):
+        if raw[i] != 0xFF:
+            i += 1
+            continue
+        marker = raw[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height = int.from_bytes(raw[i + 5 : i + 7], "big")
+            width = int.from_bytes(raw[i + 7 : i + 9], "big")
+            return {"width": width, "height": height}
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        length = int.from_bytes(raw[i + 2 : i + 4], "big")
+        if length < 2:
+            break
+        i += 2 + length
+    return {"width": 0, "height": 0}
+
+
+async def _capture_jpeg(accountId: int, page: Page, quality: int, scale: float) -> bytes:
+    if abs(scale - 1.0) < 0.01:
+        return await _screenshot_with_retry(page, type="jpeg", quality=quality)
+    info = _SLOTS[accountId]
+    vp = page.viewport_size or (info.get("telemetry") or {}).get("viewport") or {}
+    width = int(vp.get("width") or 0)
+    height = int(vp.get("height") or 0)
+    if width <= 0 or height <= 0:
+        return await _screenshot_with_retry(page, type="jpeg", quality=quality)
+    cdp = info.get("cdp_session")
+    if cdp is None:
+        cdp = await info["context"].new_cdp_session(page)
+        info["cdp_session"] = cdp
+    result = await cdp.send(
+        "Page.captureScreenshot",
+        {
+            "format": "jpeg",
+            "quality": quality,
+            "captureBeyondViewport": False,
+            "clip": {
+                "x": 0,
+                "y": 0,
+                "width": width,
+                "height": height,
+                "scale": scale,
+            },
+        },
+    )
+    return base64.b64decode(result["data"])
+
+
 @app.post("/api/agent/screenshot_b64")
-async def api_screenshot_b64(accountId: int = Query(1)):
+async def api_screenshot_b64(
+    accountId: int = Query(1),
+    quality: int = Query(72),
+    scale: float = Query(1.0),
+    known_hash: str = Query(""),
+):
     if accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{accountId} nao esta aberto")
     page = _pick_page(_SLOTS[accountId]["context"])
-    # JPEG q72 em vez de PNG: a tela ao vivo e capturada a cada ~1,5 s e
-    # trafega em base64 ate a janela do usuario. PNG de viewport cheio
-    # custava ~166 ms de encode e 5-10x mais bytes; JPEG corta o encode
-    # e a transferencia drasticamente, com nitidez de texto preservada
-    # em q72 — a digitaçao e a rolagem param de disputar CPU/rede com
-    # a captura. O campo "mime" diz ao cliente o formato real.
-    raw = await _screenshot_with_retry(page, type="jpeg", quality=72)
-    vp = page.viewport_size or {"width": 0, "height": 0}
+    quality = max(30, min(92, int(quality)))
+    scale = max(0.5, min(2.0, float(scale)))
+    # JPEG adaptativo: a janela pede qualidade/escala menores durante
+    # interação e maiores parada. Se o frame for idêntico ao que o cliente
+    # já tem (hash), devolve unchanged sem reenviar o base64 inteiro.
+    started = time.perf_counter()
+    raw = await _capture_jpeg(accountId, page, quality, scale)
+    capture_ms = round((time.perf_counter() - started) * 1000.0, 1)
+    frame_hash = hashlib.sha256(raw).hexdigest()
+    unchanged = bool(known_hash) and known_hash == frame_hash
+    info = _SLOTS[accountId]
+    tel = info.setdefault("telemetry", _new_slot_telemetry(page.url))
+    now = time.time()
+    tel["screenshot_times"].append(now)
+    tel["last_capture_ms"] = capture_ms
+    tel["last_frame_bytes"] = len(raw)
+    tel["last_frame_quality"] = quality
+    tel["last_frame_scale"] = scale
+    tel["last_frame_at"] = round(now, 3)
+    tel["last_frame_hash"] = frame_hash
+    tel["url"] = page.url
+    vp = page.viewport_size or tel.get("viewport") or {"width": 0, "height": 0}
+    tel["viewport"] = vp
+    try:
+        tel["title"] = await page.title()
+    except Exception:
+        pass
+    dims = _jpeg_dimensions(raw)
+    await _refresh_slot_state(accountId)
     return {
         "status": "OK",
         "url": page.url,
-        "title": await page.title(),
-        "width": vp["width"],
-        "height": vp["height"],
+        "title": tel.get("title"),
+        # width/height = viewport natural (coordenadas de clique);
+        # image_width/image_height = pixels reais do JPEG entregue.
+        "width": int(vp.get("width") or dims["width"]),
+        "height": int(vp.get("height") or dims["height"]),
+        "viewport_width": int(vp.get("width") or 0),
+        "viewport_height": int(vp.get("height") or 0),
+        "image_width": dims["width"],
+        "image_height": dims["height"],
+        "quality": quality,
+        "scale": scale,
+        "capture_ms": capture_ms,
+        "frame_bytes": len(raw),
+        "frame_hash": frame_hash,
+        "unchanged": unchanged,
         "mime": "image/jpeg",
-        "base64": base64.b64encode(raw).decode("ascii"),
+        "base64": "" if unchanged else base64.b64encode(raw).decode("ascii"),
+        "telemetry": _telemetry_payload(accountId, include_history=False),
     }
 
 

@@ -170,20 +170,22 @@ Crie um espaço web (fullstack) chamado **Motor V5**, na lateral
   vez que a janela muda de tamanho, e chama `setviewport` com o tamanho
   exato, sozinha, sem o usuário fazer nada. Se a janela não ajusta na
   tela toda, está errado — confira se o ajuste automático está ligado.
-- **As 9 ações abaixo**, que falam com o servidor Motor V5 local em
+- **As ações abaixo**, que falam com o servidor Motor V5 local em
   `127.0.0.1:5055` (slot 1):
 
   | Ação | O que faz |
   |---|---|
-  | `getscreen` | Tela ao vivo do navegador (PNG + URL, título e IP de saída do proxy) |
+  | `getscreen` | Tela ao vivo (JPEG adaptativo qualidade/escala + dedup por hash + telemetria do slot) |
   | `clickat` | Clica em coordenadas do viewport (como um clique de mouse) |
   | `typetext` | Digita no campo focado, com ritmo humano |
   | `presskey` | Tecla (Enter, Backspace, Tab, Escape, setas) |
   | `scrollby` | Rola a página |
   | `setviewport` | Redimensiona o viewport para o tamanho exato da janela |
   | `navigateto` | Navega para uma URL |
-  | `goback` | Volta uma página no histórico |
-  | `reloadpage` | Recarrega a página |
+  | `goback` | Volta uma página no histórico (endpoint real `/api/agent/back`) |
+  | `goforward` | Avança uma página no histórico (`/api/agent/forward`) |
+  | `reloadpage` | Recarrega a página de verdade (`/api/agent/reload`) |
+  | `gettelemetry` | CPU/memória reais da VM a cada ~1 s, com histórico p/ sparkline, + estado do slot |
 
 - **Detalhe que faz a janela funcionar (não pule):** o ambiente das ações
   do espaço injeta um `HTTP_PROXY` de saída e desvia as chamadas internas

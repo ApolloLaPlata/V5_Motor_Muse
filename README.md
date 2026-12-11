@@ -28,9 +28,15 @@ O processo completo (o mesmo para as 24 contas) está em
 - **Persistência:** unidade systemd `motor-v5` (sobe sozinha no boot,
   reinicia sozinha se cair). Na inicialização o slot 1 abre sozinho no
   `muse.ai` (desligar com `MOTOR_V5_AUTOSTART_SLOTS=` vazio no `.env`).
-- **API REST `:5055` + CLI (`motor_cli.py`):** abrir, navegar, clicar,
-  digitar, tecla, rolagem, redimensionar viewport, screenshot (arquivo e
-  base64), cookies, verificar proxy.
+- **API REST `:5055` + CLI (`motor_cli.py`):** abrir, navegar, voltar,
+  avançar, recarregar, clicar, digitar, tecla, rolagem, redimensionar
+  viewport, screenshot (arquivo e base64), cookies, verificar proxy.
+- **Telemetria real ao vivo:** `GET /api/telemetry?accountId=1` lê
+  `/proc/stat` e `/proc/meminfo` uma vez por segundo (CPU %, memória,
+  load, histórico de 3 minutos para sparkline) e junta o estado do slot
+  (conta, IP de saída, proxy fail-closed verificado na abertura, viewport,
+  carregando, voltar/avançar, tempos de navegação/captura e tamanho do
+  frame). Sem número inventado: CPU da primeira amostra sai `null`.
 - **Janela na lateral:** a conta cria a janela do navegador na lateral do
   seu Muse (espaço web fullstack), janela toda como navegador normal, com
   clique e digitação nativos. Ver o passo 9 do TUTORIAL.md.
@@ -109,7 +115,15 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 - `POST /api/agent/scroll` `{"accountId":1,"delta_x":0,"delta_y":0}`.
 - `POST /api/agent/resize` `{"accountId":1,"width":1440,"height":900}`.
 - `POST /api/agent/screenshot?accountId=1` — salva PNG em `screenshots/`.
-- `POST /api/agent/screenshot_b64?accountId=1` — PNG em base64 + url/titulo/viewport.
+- `GET  /api/telemetry?accountId=1` — CPU/memória reais da VM (histórico
+  de 3 min, 1 amostra/s) + telemetria do slot.
+- `POST /api/agent/back|forward|reload` `{"accountId":1}` — histórico e
+  recarregamento reais, com tempo de navegação medido.
+- `POST /api/agent/screenshot_b64?accountId=1&quality=72&scale=1&known_hash=...`
+  — JPEG em base64 (qualidade 30–92, escala 0,5–2) + URL/título, viewport
+  natural, pixels reais da imagem, tempo/tamanho/hash do frame e telemetria.
+  Se `known_hash` bater com o frame atual, volta `unchanged:true` sem
+  reenviar o base64.
 - `POST /api/agent/upload` / `POST /api/agent/eval`.
 - `GET  /api/agent/cookies?accountId=1` / `POST /api/agent/import_cookies`.
 
@@ -117,8 +131,13 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 
 A janela é um espaço web (fullstack) na lateral do Muse da conta, com a
 tela ao vivo do navegador e clique/digitação nativos. Ações publicadas:
-`getscreen`, `clickat`, `typetext`, `presskey`, `scrollby`, `setviewport`,
-`navigateto`, `goback`, `reloadpage`. As ações falam com o servidor local
+`getscreen`, `gettelemetry`, `clickat`, `typetext`, `presskey`, `scrollby`,
+`setviewport`, `navigateto`, `goback`, `goforward`, `reloadpage`.
+A barra superior mostra telemetria ao vivo (CPU/memória com sparkline,
+conta/IP/proxy, resolução, fps, latência e tamanho do frame), navegação
+com voltar/avançar/recarregar e estado de carregamento, e captura
+adaptativa (qualidade/escala menores durante interação, maiores parado,
+com dedup por hash). As ações falam com o servidor local
 `127.0.0.1:5055` por `curl --noproxy '*'` (sem isso o ambiente das ações
 desvia a chamada para o proxy de saída e a janela mostra offline).
 Detalhes no TUTORIAL.md, Passo 9.

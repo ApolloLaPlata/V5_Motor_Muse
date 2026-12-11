@@ -37,6 +37,8 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status")
+    p_tel = sub.add_parser("telemetry")
+    p_tel.add_argument("--slot", type=int, default=1)
 
     p_sp = sub.add_parser("set-proxy")
     p_sp.add_argument("--slot", type=int, default=1)
@@ -55,6 +57,10 @@ def main() -> None:
     p_nav = sub.add_parser("navigate")
     p_nav.add_argument("--slot", type=int, default=1)
     p_nav.add_argument("--url", required=True)
+
+    for _cmd in ("back", "forward", "reload"):
+        _p = sub.add_parser(_cmd)
+        _p.add_argument("--slot", type=int, default=1)
 
     p_clk = sub.add_parser("click")
     p_clk.add_argument("--slot", type=int, default=1)
@@ -105,6 +111,10 @@ def main() -> None:
 
     if args.cmd == "status":
         print(json.dumps(_req("GET", "/api/status"), indent=2, ensure_ascii=False))
+    elif args.cmd == "telemetry":
+        print(json.dumps(_req("GET", f"/api/telemetry?accountId={args.slot}"), indent=2, ensure_ascii=False))
+    elif args.cmd in ("back", "forward", "reload"):
+        print(json.dumps(_req("POST", f"/api/agent/{args.cmd}", {"accountId": args.slot}), indent=2, ensure_ascii=False))
     elif args.cmd == "set-proxy":
         p = parse_proxy_url(args.proxy)
         cfg = save_slot_config(
