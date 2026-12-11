@@ -88,6 +88,10 @@ class FreioGuardTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(ms, "verificar_liberado",
                                side_effect=AssertionError("nao devia consultar")), \
              mock.patch.object(ms, "_record_page_timing", new=mock.AsyncMock()), \
+             mock.patch.object(ms, "_refresh_nav_history", new=mock.AsyncMock()), \
+             mock.patch.object(ms, "_slot_telemetry",
+                               return_value={"can_go_back": False,
+                                             "can_go_forward": False}), \
              mock.patch.object(ms, "_telemetry_payload", return_value={}), \
              mock.patch.object(ms, "estado_freio", return_value={"ativo": True}):
             ms._SLOTS[1] = {"telemetry": ms._new_slot_telemetry()}

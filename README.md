@@ -282,3 +282,59 @@ de uso por um agente Muse.
   `sample_age_sec`/`stale`; FPS de captura velho volta `null`.
 - Testes: `.venv/bin/python -m unittest test_auditoria_motor
   test_regras_proxy test_motor_cli_set_proxy` (39 testes).
+
+## Auditoria 2026-12-11 — 2ª rodada (backend/servidor/CLI, fixture local)
+
+- **Lease de viewport (contrato p/ a janela/space):** `POST
+  /api/agent/resize {accountId, width, height, client_id}` — a janela
+  manda um `client_id` estável por janela (ex.: `"janela"` ou UUID da
+  aba; o CLI usa `"agente"`). Quem redimensiona segura o lease por 15s
+  (renova a cada resize próprio; a janela deve renovar ao arrastar e a
+  cada ~10s enquanto visível). Outro `client_id` com tamanho diferente
+  recebe `409 {detail:{code:"VIEWPORT_EM_USO", viewport, viewport_owner,
+  viewport_lease_until, retry_after_sec, viewport_generation}}` — esperar
+  `retry_after_sec` ou aceitar o tamanho atual. Mesmo tamanho por outro
+  cliente não rouba o lease (`lease_held_by_other:true`). Sem `client_id`
+  (legado) aplica e limpa o dono. Telemetria expõe `viewport_owner`
+  (só com lease vivo), `viewport_lease_until`,
+  `viewport_lease_remaining_sec`, `viewport_generation` (sobe só quando
+  tamanho/dono mudam; frame traz a geração p/ descartar frame velho).
+- **Voltar/avançar autoritativos:** `can_go_back/can_go_forward` vêm do
+  `Page.getNavigationHistory` do Chrome (URL repetida, SPA pushState e
+  hash corretos), na telemetria e na resposta de navigate/back/forward/
+  reload (+ `nav_index/nav_total`). Goto na mesma URL é reload (sem
+  entrada nova). Slot recém-aberto tem a new-tab como entrada anterior.
+- **Freio em sub-recurso sem falso positivo destrutivo:** iframe
+  mesmo-host 403/429/checkpoint e XHR/fetch mesmo-host 429 repetido
+  (2+/60s) freiam; img/script/cross-host/XHR 403 isolado só geram
+  `sinal_subrecurso` na telemetria. Detalhe do freio sem query string.
+- **Captura honesta:** lock próprio (frame não espera navigate), teto de
+  5s + retry degradado + `503 CAPTURA_INDISPONIVEL`; RAM <500MB livres
+  capa q55/escala 0,75 (<300MB: q40/0,5) com `degraded/degrade_reason/
+  requested_quality/requested_scale` na resposta. Screenshot em arquivo:
+  nome único em ms + poda (100 mais novos, máx. 7 dias).
+- **Teclado/foco:** `type` sem foco editável = `409 SEM_FOCO_EDITAVEL`
+  (com `foco:{tag,editable}`; `force:true` p/ canvas/terminal), delay
+  humano com teto total ~15s, máx. 20k chars. `key` aceita minúsculas e
+  aliases (`backspace`, `ctrl+a`, `esc`); tecla inválida = 400.
+- **Concorrência/timeouts:** serialização por slot de verdade (o lock
+  lia o slot errado via kwargs e tudo caía no slot 1); fila com teto
+  (`503 SLOT_OCUPADO`); `eval` serializado com `timeout_sec` (padrão
+  30, teto 120, `504 EVAL_TIMEOUT`); click/key com teto em página
+  travada; telemetria com refresh de 1,5s (`refresh_stale`,
+  `frame_age_sec`, `navigation_age_sec`, morto sem voltar/loading e
+  uptime congelado).
+- **Ciclos/órfãos:** fechar slot fecha forwarder (porta 18000+slot) e
+  cadeia local; cleanup mata a árvore do Chrome do slot se sobrar
+  (stop em página travada deixava órfãos). 10 ciclos abrir/fechar sem
+  vazamento de processo/porta/perfil. `navigate` reabre slot morto no
+  mesmo modo da abertura; start com modo/proxy diferente em slot aberto
+  = erro explícito, nunca rotação silenciosa.
+- **Segurança:** access log do uvicorn desligado e `verify_proxy` por
+  corpo JSON (credencial na query ia parar no log — provado com fake);
+  erro sem `Call log:` do Playwright e com token de query mascarado.
+  Start sem `.env` descobre o Chromium do Playwright (antes: erro opaco
+  `Binary Location Must be a String`).
+- Testes: `.venv/bin/python -m unittest test_auditoria_motor
+  test_auditoria2_motor test_regras_proxy test_motor_cli_set_proxy`
+  (52 testes).

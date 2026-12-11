@@ -233,6 +233,9 @@ def main() -> None:
     p_rsz.add_argument("--slot", type=int, default=1)
     p_rsz.add_argument("--width", type=int, required=True)
     p_rsz.add_argument("--height", type=int, required=True)
+    p_rsz.add_argument("--client-id", default="agente",
+                       help="identidade p/ lease de viewport (padrao: agente; "
+                            "a janela usa o id dela e nao disputa em silencio)")
 
     p_ck = sub.add_parser("cookies")
     p_ck.add_argument("--slot", type=int, default=1)
@@ -280,8 +283,11 @@ def main() -> None:
             raise SystemExit(2)
         print(json.dumps(resultado, indent=2))
     elif args.cmd == "verify-proxy":
-        q = f"?accountId={args.slot}" + (f"&proxy_url={urllib.parse.quote(args.proxy)}" if args.proxy else "")
-        print(json.dumps(_req("POST", f"/api/agent/verify_proxy{q}"), indent=2, ensure_ascii=False))
+        # Corpo JSON, nunca query: proxy_url com credencial na URL ia
+        # parar no access log do servidor (provado em auditoria).
+        print(json.dumps(_req("POST", "/api/agent/verify_proxy",
+                              {"accountId": args.slot, "proxy_url": args.proxy}),
+                         indent=2, ensure_ascii=False))
     elif args.cmd == "open":
         print(json.dumps(_req("POST", "/api/command/start", {"accountId": args.slot, "url": args.url, "proxy_url": args.proxy}, timeout=240), indent=2, ensure_ascii=False))
     elif args.cmd == "navigate":
@@ -301,7 +307,7 @@ def main() -> None:
     elif args.cmd == "scroll":
         print(json.dumps(_req("POST", "/api/agent/scroll", {"accountId": args.slot, "delta_x": args.dx, "delta_y": args.dy}), indent=2, ensure_ascii=False))
     elif args.cmd == "resize":
-        print(json.dumps(_req("POST", "/api/agent/resize", {"accountId": args.slot, "width": args.width, "height": args.height}), indent=2, ensure_ascii=False))
+        print(json.dumps(_req("POST", "/api/agent/resize", {"accountId": args.slot, "width": args.width, "height": args.height, "client_id": args.client_id}), indent=2, ensure_ascii=False))
     elif args.cmd == "cookies":
         print(json.dumps(_req("GET", f"/api/agent/cookies?accountId={args.slot}"), indent=2, ensure_ascii=False))
     elif args.cmd == "close":

@@ -364,3 +364,16 @@ def ensure_local_forwarder(slot_id: int, upstream: Dict[str, Any]) -> Tuple[int,
         fwd.start()
         _FORWARDERS[slot_id] = fwd
     return port, f"http://127.0.0.1:{port}"
+
+
+def stop_local_forwarder(slot_id: int) -> bool:
+    """Fecha o forwarder do slot (porta 18000+slot) e solta a credencial
+    da memoria. Sem isto, fechar o slot deixava a porta escutando com a
+    credencial do proxy viva no processo (vazamento provado em auditoria:
+    stop do slot nao chamava stop() de ninguem)."""
+    with _FWD_LOCK:
+        fwd = _FORWARDERS.pop(int(slot_id), None)
+    if fwd is None:
+        return False
+    fwd.stop()
+    return True
