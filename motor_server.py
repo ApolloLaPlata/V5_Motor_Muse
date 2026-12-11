@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Motor V5 Linux Server (:5055) — Fail-Closed Proxy + Anti-Detect Fingerprint Browser Fleet."""
+"""Motor V5 Linux Server (:5055) v1.4.0 — proxy fail-closed assertivo, anti-rotacao, freio 403/429/checkpoint, fingerprint nativo coerente."""
 
 import asyncio
 import base64
@@ -80,12 +80,21 @@ def _launch_uc_chrome(slot_id: int, chrome_dir: Path, fp: Dict[str, Any], fwd_ur
     opts.add_argument("--disable-gpu")
     opts.add_argument("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     opts.add_argument("--enforce-webrtc-ip-permission-check")
-    opts.add_argument(f"--lang={fp['locale']}")
+    # Desenho C# do PC: QUIC e DNS prefetch desligados (sem vazamento
+    # fora do proxy).
+    opts.add_argument("--disable-quic")
+    opts.add_argument("--dns-prefetch-disable")
+    locale = fp.get('locale') or 'pt-BR'
+    opts.add_argument(f"--lang={locale}")
+    # Coerencia nativa: navigator.languages/Accept-Language no locale do
+    # proxy (sem isto o Chrome da VM expoe en-US com timezone de SP).
+    opts.add_argument(f"--accept-lang={locale},{locale.split('-')[0]},en-US,en")
     opts.add_argument(f"--window-size={fp['viewport']['width']},{fp['viewport']['height']}")
-    # Fingerprint do slot: o Chrome via CDP não aceita user_agent no
-    # launch, então passa via argumento (evita "HeadlessChrome"/Linux
-    # no UA e mantém Windows/Chrome 131 da fingerprint).
-    opts.add_argument(f"--user-agent={fp['user_agent']}")
+    # native_coherent (padrao): UA NATIVO do Chrome real, sem --user-agent,
+    # para UA/Sec-CH-UA/userAgentData/TLS baterem. --user-agent de lista
+    # so em game_spoof explicito (opcao desligada p/ canais).
+    if fp.get("identity_mode") == "game_spoof" and fp.get("user_agent"):
+        opts.add_argument(f"--user-agent={fp['user_agent']}")
     if fwd_url:
         opts.add_argument(f"--proxy-server={fwd_url}")
         opts.add_argument("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
@@ -110,12 +119,20 @@ def _launch_uc_chrome(slot_id: int, chrome_dir: Path, fp: Dict[str, Any], fwd_ur
 
 from fingerprint import build_stealth_init_script, get_slot_profile_dir, load_or_create_fingerprint
 from proxy_guard import ensure_local_forwarder, load_slots, parse_proxy_url, resolve_slot_proxy, save_slot_config, verify_proxy_exit
+from regras_proxy import (
+    FreioAtivoError,
+    detectar_sinal_bloqueio,
+    estado_freio,
+    liberar_freio,
+    registrar_freio,
+    verificar_liberado,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 SCREENSHOTS_DIR = BASE_DIR / "screenshots"
 SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Motor V5 Linux (Muse VM)", version="1.3.0")
+app = FastAPI(title="Motor V5 Linux (Muse VM)", version="1.4.0")
 
 _PW: Optional[Playwright] = None
 _SLOTS: Dict[int, Dict[str, Any]] = {}
@@ -203,6 +220,11 @@ class StartReq(BaseModel):
     url: str = "about:blank"
     proxy_url: str = ""
     proxy_mode: Optional[str] = None
+
+
+class FreioLiberarReq(BaseModel):
+    accountId: int = 1
+    motivo: str = ""
 
 
 class ImportCookiesReq(BaseModel):
@@ -346,6 +368,10 @@ def _ensure_telemetry_sampler() -> None:
 def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
     info = _SLOTS.get(slot_id)
     cfg = load_slots().get(str(slot_id)) or {}
+    try:
+        freio = estado_freio(slot_id)
+    except Exception:
+        freio = {"ativo": False}
     if not info:
         return {
             "accountId": slot_id,
@@ -354,12 +380,13 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
             "loading": False,
             "can_go_back": False,
             "can_go_forward": False,
+            "freio": freio,
         }
     tel = info.get("telemetry") or {}
     try:
         page = _pick_page(info["context"])
         url = page.url
-        viewport = page.viewport_size or {}
+        viewport = page.viewport_size or tel.get("viewport") or {}
     except Exception:
         url = tel.get("url") or ""
         viewport = tel.get("viewport") or {}
@@ -401,6 +428,7 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
         "last_frame_scale": tel.get("last_frame_scale"),
         "last_frame_at": tel.get("last_frame_at"),
         "last_interaction_at": tel.get("last_interaction_at"),
+        "freio": freio,
     }
 
 
@@ -471,6 +499,25 @@ def _mark_interaction(slot_id: int) -> None:
         )
 
 
+def _registrar_sinal_bloqueio(slot_id: int, tipo: str, detalhe: str, url: str) -> None:
+    """Freio + telemetria ao detectar 403/429/checkpoint/captcha.
+
+    Regra do PC: 403/checkpoint/captcha congela ate liberacao manual;
+    429 backoff de horas. Nunca relogar nem rotacionar proxy.
+    """
+    try:
+        host = urlparse(url or "").hostname or ""
+        estado = registrar_freio(slot_id, tipo, detalhe=detalhe, host=host)
+    except Exception:
+        return
+    info = _SLOTS.get(slot_id)
+    if info:
+        tel = info.setdefault("telemetry", _new_slot_telemetry())
+        tel["freio"] = estado
+        tel["last_error"] = f"FREIO {tipo} em {host or url}"[:300]
+    print(f"[motor-v5] FREIO slot #{slot_id}: {tipo} em {host or url}", flush=True)
+
+
 def _attach_page_telemetry(slot_id: int, page: Page) -> None:
     def on_navigated(frame) -> None:
         try:
@@ -479,6 +526,24 @@ def _attach_page_telemetry(slot_id: int, page: Page) -> None:
                 if info:
                     info.setdefault("telemetry", _new_slot_telemetry())["loading"] = True
                 _record_history(slot_id, frame.url)
+                tipo = detectar_sinal_bloqueio(None, frame.url, "")
+                if tipo in ("checkpoint", "captcha"):
+                    _registrar_sinal_bloqueio(
+                        slot_id, tipo, f"navegou para {frame.url}", frame.url)
+        except Exception:
+            pass
+
+    def on_response(response) -> None:
+        try:
+            if response.frame != page.main_frame:
+                return
+            if response.request.resource_type != "document":
+                return
+            tipo = detectar_sinal_bloqueio(response.status, response.url, "")
+            if tipo in ("http_403", "http_429"):
+                _registrar_sinal_bloqueio(
+                    slot_id, tipo, f"HTTP {response.status} {response.url}",
+                    response.url)
         except Exception:
             pass
 
@@ -488,6 +553,7 @@ def _attach_page_telemetry(slot_id: int, page: Page) -> None:
             info.setdefault("telemetry", _new_slot_telemetry())["loading"] = False
 
     page.on("framenavigated", on_navigated)
+    page.on("response", on_response)
     page.on("domcontentloaded", on_loaded)
     page.on("load", on_loaded)
 
@@ -557,6 +623,10 @@ async def _refresh_slot_state(slot_id: int) -> None:
 async def _navigate_timed(slot_id: int, page: Page, action: str, url: str = "") -> Dict[str, Any]:
     info = _SLOTS.get(slot_id)
     tel = info.setdefault("telemetry", _new_slot_telemetry()) if info else _new_slot_telemetry()
+    if action == "goto" and url and url != "about:blank":
+        # Freio ativo recusa navegar (about:blank sempre liberado p/
+        # estacionar a janela). Erro claro: FREIO_ATIVO.
+        verificar_liberado(slot_id)
     tel["loading"] = True
     tel["last_error"] = None
     started = time.perf_counter()
@@ -595,6 +665,15 @@ async def _navigate_timed(slot_id: int, page: Page, action: str, url: str = "") 
         tel["last_navigation_at"] = round(time.time(), 3)
         tel["loading"] = False
     await _record_page_timing(slot_id, page)
+    sinal_bloqueio = None
+    if action == "goto" and url and url != "about:blank":
+        sinal_bloqueio = detectar_sinal_bloqueio(
+            None, page.url, tel.get("title") or "")
+        if sinal_bloqueio in ("checkpoint", "captcha"):
+            _registrar_sinal_bloqueio(
+                slot_id, sinal_bloqueio,
+                f"pos-navegacao {page.url} titulo={tel.get('title')!r}",
+                page.url)
     if action in ("back", "forward"):
         # go_back/go_forward com wait_until=commit podem devolver None em
         # navegação same-document mesmo tendo mudado a URL.
@@ -607,6 +686,8 @@ async def _navigate_timed(slot_id: int, page: Page, action: str, url: str = "") 
         "url": page.url,
         "title": tel.get("title"),
         "navigation_ms": tel.get("last_navigation_ms"),
+        "sinal_bloqueio": sinal_bloqueio,
+        "freio": estado_freio(slot_id),
         "telemetry": _telemetry_payload(slot_id, include_history=False),
     }
 
@@ -760,6 +841,8 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
                 "telemetry": _telemetry_payload(slot_id, include_history=False),
             }
 
+        if url and url != "about:blank":
+            verificar_liberado(slot_id)
         proxy_info = resolve_slot_proxy(slot_id, override_proxy_url=proxy_url, proxy_mode=proxy_mode)
         # Se o proxy do slot e uma cadeia local sem ouvinte, sobe a cadeia
         # do proprio repo (proxy_cadeia.py) antes de verificar o IP.
@@ -776,7 +859,10 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             _, fwd_url = ensure_local_forwarder(slot_id, proxy_info)
 
         slots_cfg = load_slots()
-        slot_cfg = slots_cfg.get(str(slot_id)) or {}
+        slot_cfg = dict(slots_cfg.get(str(slot_id)) or {})
+        # Timezone/locale da geolocalizacao do proxy (cfg ou MAPA-CONTAS).
+        slot_cfg.setdefault("timezone", proxy_info.get("timezone") or "America/Sao_Paulo")
+        slot_cfg.setdefault("locale", proxy_info.get("locale") or "pt-BR")
         fp = load_or_create_fingerprint(slot_id, slot_cfg)
         pdir = get_slot_profile_dir(slot_id)
         chrome_dir = pdir / "chrome_data"
@@ -806,18 +892,25 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             _launch_uc_chrome, slot_id, chrome_dir, fp, fwd_url, headless
         )
         browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
-        ctx = browser.contexts[0] if browser.contexts else await browser.new_context(
-            user_agent=fp["user_agent"],
-            locale=fp["locale"],
-            timezone_id=fp["timezone"],
-            viewport=fp["viewport"],
-            geolocation=fp["geolocation"],
-            permissions=["geolocation"],
-        )
-        # O undetected-chromedriver já esconde a automação; aplica só o
-        # script próprio da fingerprint (plataforma, idiomas, hardware,
-        # WebGL, ruído de canvas) para manter a fingerprint do slot.
-        await ctx.add_init_script(build_stealth_init_script(fp))
+        if browser.contexts:
+            ctx = browser.contexts[0]
+        else:
+            ctx_kwargs: Dict[str, Any] = {
+                "locale": fp["locale"],
+                "timezone_id": fp["timezone"],
+                "viewport": fp["viewport"],
+            }
+            if fp.get("identity_mode") == "game_spoof":
+                # Spoof explicito: UA de lista + geolocation permitida.
+                ctx_kwargs["user_agent"] = fp["user_agent"]
+                ctx_kwargs["geolocation"] = fp["geolocation"]
+                ctx_kwargs["permissions"] = ["geolocation"]
+            ctx = await browser.new_context(**ctx_kwargs)
+        # native_coherent: script vazio, nada injetado (UC trata automacao).
+        # game_spoof: injeta platform/WebGL/canvas/hardware do slot.
+        stealth_script = build_stealth_init_script(fp)
+        if stealth_script:
+            await ctx.add_init_script(stealth_script)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         _SLOTS[slot_id] = {
             "accountId": slot_id,
@@ -843,6 +936,20 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             await _apply_viewport(slot_id, page, fp["viewport"]["width"], fp["viewport"]["height"])
         except Exception:
             pass
+        # Timezone/locale do proxy via CDP (desenho C#: Emulation overrides).
+        try:
+            info = _SLOTS[slot_id]
+            cdp = info.get("cdp_session")
+            if cdp is None:
+                cdp = await ctx.new_cdp_session(page)
+                info["cdp_session"] = cdp
+            await cdp.send("Emulation.setTimezoneOverride",
+                           {"timezoneId": fp["timezone"]})
+            await cdp.send("Emulation.setLocaleOverride",
+                           {"locale": fp["locale"]})
+        except Exception as exc:
+            print(f"[motor-v5] override timezone/locale slot #{slot_id} falhou: {exc}",
+                  flush=True)
         if url and url != "about:blank":
             await _navigate_timed(slot_id, page, "goto", url)
         return {
@@ -898,7 +1005,7 @@ async def dashboard():
         cards.append(
             f"<div style='border:1px solid #334155;padding:12px;border-radius:10px;background:#0f172a;margin:8px 0'>"
             f"<b>Slot #{sid}</b> | Exit IP: <code>{info['exit_ip']}</code> | Proxy: <code>{info['proxy_host']}</code><br/>"
-            f"URL: <code>{cur_url}</code> | UA: <small>{info['fingerprint']['user_agent'][:75]}...</small></div>"
+            f"URL: <code>{cur_url}</code> | Identidade: <small>{info['fingerprint'].get('identity_mode', 'native_coherent')}</small></div>"
         )
     body = "".join(cards) or "<p>Nenhum slot aberto no momento. Use <code>motor_cli.py open --slot 1</code>.</p>"
     return f"<html><body style='background:#020617;color:#e2e8f0;font-family:sans-serif;padding:24px'><h2>Motor V5 Linux (Muse VM :5055)</h2>{body}</body></html>"
@@ -974,6 +1081,18 @@ async def api_fleet():
     return {"status": "OK", "slots": slots, "configured": {k: _sanitize_slot_config(v) for k, v in load_slots().items()}}
 
 
+@app.get("/api/agent/freio")
+async def api_freio_estado(accountId: int = Query(1)):
+    return {"status": "OK", "accountId": accountId, "freio": estado_freio(accountId)}
+
+
+@app.post("/api/agent/freio/liberar")
+async def api_freio_liberar(req: FreioLiberarReq):
+    """Liberacao MANUAL do freio (decisao humana, motivo registrado)."""
+    estado = liberar_freio(req.accountId, req.motivo)
+    return {"status": "OK", "accountId": req.accountId, "freio": estado}
+
+
 @app.post("/api/agent/verify_proxy")
 async def api_verify_proxy(accountId: int = Query(1), proxy_url: str = Query("")):
     try:
@@ -1007,7 +1126,10 @@ async def api_navigate(req: NavigateReq):
         started = await _start_slot(req.accountId, url=req.url)
         return {**started, "action": "goto", "moved": True}
     page = _pick_page(_SLOTS[req.accountId]["context"])
-    return await _navigate_timed(req.accountId, page, "goto", req.url)
+    try:
+        return await _navigate_timed(req.accountId, page, "goto", req.url)
+    except FreioAtivoError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 async def _nav_action(req: NavActionReq, action: str):

@@ -166,7 +166,8 @@ conta do maestro; você salva os cookies.
 ## 🛠️ ENDPOINTS HTTP (`http://127.0.0.1:5055`)
 - `GET  /api/status` — ONLINE, slots ativos/configurados.
 - `GET  /api/agent/fleet` — slots ativos (config sem credencial).
-- `POST /api/agent/verify_proxy?accountId=1`
+- `POST /api/agent/verify_proxy?accountId=1` — pré-voo assertivo (IP = esperado)
+- `GET  /api/agent/freio?accountId=1` / `POST /api/agent/freio/liberar`
 - `POST /api/command/start` (`{"accountId": 1, "url": "..."}`)
 - `POST /api/command/stop?id=1`
 - `POST /api/agent/navigate`
@@ -181,6 +182,52 @@ conta do maestro; você salva os cookies.
 - `POST /api/agent/eval`
 - `GET  /api/agent/cookies?accountId=1`
 - `POST /api/agent/import_cookies`
+
+## Regras de proxy v1.4.0 (grau do PC do Apollo)
+
+Desenho: **1 conta = 1 proxy fixo = 1 fingerprint = 1 perfil persistente**,
+fail-closed, timezone casando com a cidade do proxy. Implementado em
+`regras_proxy.py` + `proxy_guard.py` + `fingerprint.py` (testes:
+`.venv/bin/python -m unittest test_regras_proxy`).
+
+- **Pré-voo assertivo:** antes de abrir, o Motor mede o IP de saída pelo
+  proxy e exige igualdade com o IP esperado real (`expected_ip` do slot ou
+  `contas[].ip_saida` do MAPA-CONTAS, path em `V5_MAPA_CONTAS`). Divergiu:
+  `FAIL_CLOSED_EXIT_IP_MISMATCH` e não abre. Sem proxy/proxy morto:
+  fail-closed, nunca navega direto (kill-switch).
+- **Anti-rotação (inviolável):** conta existente não muda de rede. Proxy
+  com erro/morto = conta para e ticket humano; nunca rotaciona para outro
+  proxy, nunca troca de IP para contornar bloqueio/captcha. Override com
+  host:porta diferente do configurado é recusado (`ANTI_ROTACAO_PROXY`);
+  `MOTOR_V5_PERMITIR_TROCA_PROXY=1` é só para setup de conta nova.
+  Proxy reserva só nasce com conta nova.
+- **Freio em bloqueio:** HTTP 403, checkpoint ou captcha congelam o slot
+  até liberação manual; HTTP 429 = backoff de horas (padrão 4h,
+  `MOTOR_V5_FREIO_429_HORAS`). Estado persistido em
+  `profiles/slot_<id>/freio.json`, exposto na telemetria (`freio`).
+  Navegar com freio ativo: erro `FREIO_ATIVO` (about:blank é liberado).
+  Consultar: `GET /api/agent/freio?accountId=1`. Liberar (decisão humana,
+  depois de resolver na janela com o proxy da conta):
+  `POST /api/agent/freio/liberar` `{"accountId":1,"motivo":"..."}`.
+  Nunca relogar nem rotacionar em resposta a bloqueio.
+- **Quarentena:** proxy ligado a conta banida/restringida está queimado
+  para sempre, inclusive social (`quarentena_proxies.json`; os 4 proxies
+  do notebook do farm estão registrados com `ip_porta: null` até os IPs
+  serem identificados). Pool social é exclusivo. Proxy/IP esperado em
+  quarentena: `FAIL_CLOSED_PROXY_QUARENTENA`.
+- **Fingerprint nativo coerente (padrão):** `identity_mode` do slot,
+  padrão `native_coherent` — UA nativo do Chrome real, sem UA de lista,
+  sem spoof de platform/WebGL/canvas/hardware, script injetado vazio;
+  locale pt-BR e timezone do proxy via CDP; WebRTC sem vazamento, QUIC e
+  DNS prefetch desligados. `game_spoof` (spoof determinístico do farm) é
+  opção desligada: só com `"identity_mode": "game_spoof"` explícito no
+  slot, nunca em canal social sem decisão explícita. Fingerprint antigo
+  com spoof é migrado para nativo preservando viewport/timezone/locale.
+- **Anti-sincronia de postagem:** `jitter_postagem(conta_id, dia_iso)`
+  dá offset determinístico por conta+dia e
+  `horarios_dessincronizados(conta_ids, base_minutos, janela_min)`
+  garante minutos distintos entre canais. Nunca vários canais no mesmo
+  minuto nem horário cravado igual todo dia.
 
 ## 🔁 PERSISTÊNCIA
 - Unidade systemd `motor-v5`: `systemctl status motor-v5` / `restart motor-v5`.

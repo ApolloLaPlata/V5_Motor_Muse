@@ -1,4 +1,4 @@
-# Tutorial — Instalar o Motor V5 v1.1 (navegador padrão com proxy)
+# Tutorial — Instalar o Motor V5 v1.4.0 (navegador padrão com proxy)
 
 Para outra conta Muse instalar o Motor V5 do zero, no PRÓPRIO ambiente,
 e ficar com o mesmo navegador que o maestro usa. É o mesmo processo para
@@ -252,7 +252,8 @@ te acessa e você acessa ele — os dois lados funcionam.
 |---|---|---|
 | `FAIL_CLOSED_NO_PROXY` | Falta `V5_PROXY_URL` no `.env` ou slot sem `proxy_url` | Preencha o `.env` (Passo 2) e reinicie (`bash start.sh`) |
 | `FAIL_CLOSED_PROXY_UNREACHABLE` | Proxy fora do ar ou cadeia fora do ar | Confira `curl -s http://127.0.0.1:19001/saude` e o `verify-proxy` |
-| `exit_ip` não é o do seu proxy | Proxy no `.env` é de outra conta ou está errado | Peça a sua URL de novo por DM no Canal (Passo 0) |
+| `FAIL_CLOSED_EXIT_IP_MISMATCH` | IP de saída ≠ esperado do mapa: proxy trocado/remanejado | Não contorne nem troque o proxy; avise o maestro |
+| `FREIO_ATIVO` | 403/429/checkpoint/captcha freou o slot | Humano resolve na janela e libera (`POST /api/agent/freio/liberar`); nunca relogar/rotacionar |
 | `Elemento nao ficou visivel em 10s (408)` | Seletor bateu em elemento oculto/duplicado | Use seletor mais específico ou clique por coordenadas (`click --x --y`) |
 | Servidor não responde | Servidor parado | `bash start.sh`; logs em `motor_v5.log` |
 | Janela mostra offline | Ações sem `--noproxy '*'` ou servidor parado | Confira o servidor (`/api/status` = `ONLINE`) e se as ações usam `curl --noproxy '*'` |
@@ -260,6 +261,52 @@ te acessa e você acessa ele — os dois lados funcionam.
 | Login diz "senha incorreta" | Senha errada (há senha do Facebook e senha padrão, são diferentes) | Use a senha da conta no cofre; não tente várias vezes seguidas (pode bloquear) |
 | Arquivo na Oracle dá 401/403 | Token do Canal não tem acesso ao HD | Não use o arquivo na Oracle. Peça a URL por DM no Canal (Passo 0) |
 | Cofre só devolve substituto | Cofre não entrega URL em texto | Não use o cofre para proxy. Peça a URL por DM no Canal (Passo 0) |
+
+## Regras de proxy v1.4.0 (grau do PC do Apollo)
+
+Desenho: **1 conta = 1 proxy fixo = 1 fingerprint = 1 perfil persistente**,
+fail-closed, timezone casando com a cidade do proxy. Implementado em
+`regras_proxy.py` + `proxy_guard.py` + `fingerprint.py` (testes:
+`.venv/bin/python -m unittest test_regras_proxy`).
+
+- **Pré-voo assertivo:** antes de abrir, o Motor mede o IP de saída pelo
+  proxy e exige igualdade com o IP esperado real (`expected_ip` do slot ou
+  `contas[].ip_saida` do MAPA-CONTAS, path em `V5_MAPA_CONTAS`). Divergiu:
+  `FAIL_CLOSED_EXIT_IP_MISMATCH` e não abre. Sem proxy/proxy morto:
+  fail-closed, nunca navega direto (kill-switch).
+- **Anti-rotação (inviolável):** conta existente não muda de rede. Proxy
+  com erro/morto = conta para e ticket humano; nunca rotaciona para outro
+  proxy, nunca troca de IP para contornar bloqueio/captcha. Override com
+  host:porta diferente do configurado é recusado (`ANTI_ROTACAO_PROXY`);
+  `MOTOR_V5_PERMITIR_TROCA_PROXY=1` é só para setup de conta nova.
+  Proxy reserva só nasce com conta nova.
+- **Freio em bloqueio:** HTTP 403, checkpoint ou captcha congelam o slot
+  até liberação manual; HTTP 429 = backoff de horas (padrão 4h,
+  `MOTOR_V5_FREIO_429_HORAS`). Estado persistido em
+  `profiles/slot_<id>/freio.json`, exposto na telemetria (`freio`).
+  Navegar com freio ativo: erro `FREIO_ATIVO` (about:blank é liberado).
+  Consultar: `GET /api/agent/freio?accountId=1`. Liberar (decisão humana,
+  depois de resolver na janela com o proxy da conta):
+  `POST /api/agent/freio/liberar` `{"accountId":1,"motivo":"..."}`.
+  Nunca relogar nem rotacionar em resposta a bloqueio.
+- **Quarentena:** proxy ligado a conta banida/restringida está queimado
+  para sempre, inclusive social (`quarentena_proxies.json`; os 4 proxies
+  do notebook do farm estão registrados com `ip_porta: null` até os IPs
+  serem identificados). Pool social é exclusivo. Proxy/IP esperado em
+  quarentena: `FAIL_CLOSED_PROXY_QUARENTENA`.
+- **Fingerprint nativo coerente (padrão):** `identity_mode` do slot,
+  padrão `native_coherent` — UA nativo do Chrome real, sem UA de lista,
+  sem spoof de platform/WebGL/canvas/hardware, script injetado vazio;
+  locale pt-BR e timezone do proxy via CDP; WebRTC sem vazamento, QUIC e
+  DNS prefetch desligados. `game_spoof` (spoof determinístico do farm) é
+  opção desligada: só com `"identity_mode": "game_spoof"` explícito no
+  slot, nunca em canal social sem decisão explícita. Fingerprint antigo
+  com spoof é migrado para nativo preservando viewport/timezone/locale.
+- **Anti-sincronia de postagem:** `jitter_postagem(conta_id, dia_iso)`
+  dá offset determinístico por conta+dia e
+  `horarios_dessincronizados(conta_ids, base_minutos, janela_min)`
+  garante minutos distintos entre canais. Nunca vários canais no mesmo
+  minuto nem horário cravado igual todo dia.
 
 ## Regras (resumo — leia NOTAS.md)
 
@@ -270,3 +317,5 @@ te acessa e você acessa ele — os dois lados funcionam.
 5. Uma conta = um proxy = um slot. Cada conta no seu próprio ambiente.
 6. **O proxy vem por DM no Canal.** Não por cofre, não pelo arquivo na Oracle.
 7. **A janela na lateral você cria.** O maestro não cria por você.
+8. **Anti-rotação + freio (v1.4.0):** conta não muda de proxy; bloqueio
+   congela/backoff — ver seção "Regras de proxy v1.4.0".

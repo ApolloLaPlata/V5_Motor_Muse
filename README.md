@@ -20,11 +20,11 @@ O processo completo (o mesmo para as 24 contas) está em
   Webshare → destino. O upstream da cadeia vem do `.env` (`V5_PROXY_URL`).
 - **Túnel loopback autenticado:** o navegador fala com o forwarder interno
   (`127.0.0.1:18000+slot`), que injeta a autenticação do proxy.
-- **Fingerprint determinística persistente:** `profiles/slot_<id>/`
+- **Fingerprint nativo coerente (padrão v1.4.0):** `profiles/slot_<id>/`
   guarda `fingerprint.json` + `chrome_data/` isolado por conta (sessão,
-  cookies e login sobrevivem a reinícios). WebRTC UDP bloqueado, locale
-  `pt-BR`, timezone `America/Sao_Paulo`, WebGL/Canvas spoofed e
-  `navigator.webdriver` removido.
+  cookies e login sobrevivem a reinícios). UA nativo do Chrome, sem spoof
+  de platform/WebGL/canvas; locale `pt-BR`, timezone do proxy via CDP,
+  WebRTC/QUIC/DNS prefetch sem vazamento. `game_spoof` só explícito.
 - **Persistência:** unidade systemd `motor-v5` (sobe sozinha no boot,
   reinicia sozinha se cair). Na inicialização o slot 1 abre sozinho no
   `muse.ai` (desligar com `MOTOR_V5_AUTOSTART_SLOTS=` vazio no `.env`).
@@ -93,7 +93,10 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 - `motor_server.py` — servidor FastAPI `:5055` (loopback apenas).
 - `proxy_cadeia.py` — cadeia local VM -> egress -> Webshare (sobe sozinha).
 - `proxy_guard.py` — fail-closed + forwarder interno + verificacao de IP.
-- `fingerprint.py` — fingerprint deterministica por slot.
+- `fingerprint.py` — fingerprint por slot (nativo coerente; game_spoof opt-in).
+- `regras_proxy.py` — anti-rotação, freio 403/429/checkpoint, quarentena, jitter.
+- `quarentena_proxies.json` — proxies queimados (nunca em social).
+- `test_regras_proxy.py` — testes sem rede das regras (unittest).
 - `motor_cli.py` — CLI (`status, set-proxy, verify-proxy, open, navigate,
   click, type, key, scroll, resize, upload, eval, screenshot, cookies, close`).
 - `slots.json` — configuracao dos slots (gitignore; copiar de
@@ -105,7 +108,9 @@ Webshare BR (proxy dedicado da conta) -> internet (IP de saida = IP do proxy)
 
 - `GET  /api/status` — ONLINE, slots ativos/configurados.
 - `GET  /api/agent/fleet` — slots ativos (config sem credencial).
-- `POST /api/agent/verify_proxy?accountId=1` — verifica IP de saida.
+- `POST /api/agent/verify_proxy?accountId=1` — pré-voo assertivo de IP.
+- `GET  /api/agent/freio?accountId=1` — estado do freio do slot.
+- `POST /api/agent/freio/liberar` `{"accountId":1,"motivo":"..."}` — liberação manual.
 - `POST /api/command/start` `{"accountId":1,"url":"..."}` — abre o slot.
 - `POST /api/command/stop?id=1` — fecha o slot.
 - `POST /api/agent/navigate` `{"accountId":1,"url":"..."}`.
@@ -145,6 +150,52 @@ O ajuste do viewport é padrão e automático (a janela mede a área ao
 abrir e a cada resize e chama `setviewport` com o tamanho exato,
 sozinha) — a janela ocupa a tela toda por padrão.
 
+## Regras de proxy v1.4.0 (grau do PC do Apollo)
+
+Desenho: **1 conta = 1 proxy fixo = 1 fingerprint = 1 perfil persistente**,
+fail-closed, timezone casando com a cidade do proxy. Implementado em
+`regras_proxy.py` + `proxy_guard.py` + `fingerprint.py` (testes:
+`.venv/bin/python -m unittest test_regras_proxy`).
+
+- **Pré-voo assertivo:** antes de abrir, o Motor mede o IP de saída pelo
+  proxy e exige igualdade com o IP esperado real (`expected_ip` do slot ou
+  `contas[].ip_saida` do MAPA-CONTAS, path em `V5_MAPA_CONTAS`). Divergiu:
+  `FAIL_CLOSED_EXIT_IP_MISMATCH` e não abre. Sem proxy/proxy morto:
+  fail-closed, nunca navega direto (kill-switch).
+- **Anti-rotação (inviolável):** conta existente não muda de rede. Proxy
+  com erro/morto = conta para e ticket humano; nunca rotaciona para outro
+  proxy, nunca troca de IP para contornar bloqueio/captcha. Override com
+  host:porta diferente do configurado é recusado (`ANTI_ROTACAO_PROXY`);
+  `MOTOR_V5_PERMITIR_TROCA_PROXY=1` é só para setup de conta nova.
+  Proxy reserva só nasce com conta nova.
+- **Freio em bloqueio:** HTTP 403, checkpoint ou captcha congelam o slot
+  até liberação manual; HTTP 429 = backoff de horas (padrão 4h,
+  `MOTOR_V5_FREIO_429_HORAS`). Estado persistido em
+  `profiles/slot_<id>/freio.json`, exposto na telemetria (`freio`).
+  Navegar com freio ativo: erro `FREIO_ATIVO` (about:blank é liberado).
+  Consultar: `GET /api/agent/freio?accountId=1`. Liberar (decisão humana,
+  depois de resolver na janela com o proxy da conta):
+  `POST /api/agent/freio/liberar` `{"accountId":1,"motivo":"..."}`.
+  Nunca relogar nem rotacionar em resposta a bloqueio.
+- **Quarentena:** proxy ligado a conta banida/restringida está queimado
+  para sempre, inclusive social (`quarentena_proxies.json`; os 4 proxies
+  do notebook do farm estão registrados com `ip_porta: null` até os IPs
+  serem identificados). Pool social é exclusivo. Proxy/IP esperado em
+  quarentena: `FAIL_CLOSED_PROXY_QUARENTENA`.
+- **Fingerprint nativo coerente (padrão):** `identity_mode` do slot,
+  padrão `native_coherent` — UA nativo do Chrome real, sem UA de lista,
+  sem spoof de platform/WebGL/canvas/hardware, script injetado vazio;
+  locale pt-BR e timezone do proxy via CDP; WebRTC sem vazamento, QUIC e
+  DNS prefetch desligados. `game_spoof` (spoof determinístico do farm) é
+  opção desligada: só com `"identity_mode": "game_spoof"` explícito no
+  slot, nunca em canal social sem decisão explícita. Fingerprint antigo
+  com spoof é migrado para nativo preservando viewport/timezone/locale.
+- **Anti-sincronia de postagem:** `jitter_postagem(conta_id, dia_iso)`
+  dá offset determinístico por conta+dia e
+  `horarios_dessincronizados(conta_ids, base_minutos, janela_min)`
+  garante minutos distintos entre canais. Nunca vários canais no mesmo
+  minuto nem horário cravado igual todo dia.
+
 ## Regras (invioláveis)
 
 1. **NUNCA** use o navegador padrão do Muse (`browser`) para rede social,
@@ -161,11 +212,17 @@ sozinha) — a janela ocupa a tela toda por padrão.
    outras contas; cada conta roda o Motor V5 no PRÓPRIO ambiente.
 6. **O proxy vem por DM no Canal.** Não por cofre, não pelo arquivo na Oracle.
 7. **A janela na lateral você cria.** O maestro não cria por você.
+8. **Anti-rotação + freio:** proxy morto/bloqueio = conta para; nunca
+   trocar de IP, nunca relogar em 403/429/checkpoint (ver seção v1.4.0).
 
 ## Problemas comuns
 
 - `FAIL_CLOSED_NO_PROXY` — faltou `V5_PROXY_URL` no `.env` ou o slot não
   tem `proxy_url` em `slots.json`. Preencha e reinicie (`bash start.sh`).
+- `FAIL_CLOSED_EXIT_IP_MISMATCH` — IP de saída medido ≠ esperado (mapa).
+  Proxy trocado/remanejado: não contorne, avise o maestro.
+- `FREIO_ATIVO` — slot freado por 403/429/checkpoint/captcha. Humano
+  resolve e libera via `POST /api/agent/freio/liberar`.
 - `FAIL_CLOSED_PROXY_UNREACHABLE` — o proxy não respondeu (cadeia fora
   do ar ou proxy inválido). Confira `curl -s http://127.0.0.1:19001/saude`
   e o `verify-proxy`.

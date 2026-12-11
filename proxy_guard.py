@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Fail-closed proxy guard & local authenticated HTTP/CONNECT forwarder for Motor V5 Linux."""
+"""Fail-closed proxy guard & local authenticated HTTP/CONNECT forwarder for Motor V5 Linux.
+
+Pré-voo ASSERTIVO (grau do PC, analise 2026-12-11 §3/§4): antes de abrir,
+mede o IP de saída pelo proxy e EXIGE igualdade com o IP esperado real
+(slots.json ou MAPA-CONTAS). Divergiu = FAIL_CLOSED_EXIT_IP_MISMATCH, não
+abre. Anti-rotação e quarentena vêm de regras_proxy.py. Sem proxy ou proxy
+morto = fail-closed, nunca navega direto (kill-switch).
+"""
 
 import base64
+import ipaddress
 import json
 import os
 import select
@@ -13,6 +21,8 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
+
+from regras_proxy import proxy_em_quarentena, validar_sem_rotacao
 
 BASE_DIR = Path(__file__).resolve().parent
 SLOTS_FILE = BASE_DIR / "slots.json"
@@ -68,14 +78,71 @@ def parse_proxy_url(proxy_url: str) -> Dict[str, Any]:
     }
 
 
+def _ip_real(valor: str) -> bool:
+    """True se é IP de verdade (não vazio, não loopback, não unspecified)."""
+    texto = (valor or "").strip()
+    if not texto:
+        return False
+    try:
+        ip = ipaddress.ip_address(texto)
+    except ValueError:
+        return False
+    return not (ip.is_loopback or ip.is_unspecified)
+
+
+def assert_exit_ip(exit_ip: str, expected_ip: str) -> None:
+    """Asserta IP de saída == esperado quando o esperado é IP real.
+
+    Testável sem rede. Esperado vazio/loopback (cadeia local sem mapa)
+    não asserta — mas com MAPA-CONTAS o esperado é sempre o IP real.
+    """
+    if _ip_real(expected_ip) and (exit_ip or "").strip() != expected_ip.strip():
+        raise RuntimeError(
+            f"FAIL_CLOSED_EXIT_IP_MISMATCH: IP de saida medido {exit_ip!r} "
+            f"!= IP esperado {expected_ip!r}. Nao abre: proxy trocado, "
+            "remanejado por sync ou de outra conta. Conta existente nao "
+            "muda de rede (anti-rotacao)."
+        )
+
+
+def _mapa_contas_slot(slot_id: int) -> Dict[str, Any]:
+    """Entrada do slot no MAPA-CONTAS (fonte do IP esperado real)."""
+    path = Path(os.environ.get(
+        "V5_MAPA_CONTAS",
+        str(Path.home() / "workspace" / "hive-buzz-v5" / "MAPA-CONTAS.json"),
+    )).expanduser()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    for conta in (data.get("contas") or []) if isinstance(data, dict) else []:
+        if isinstance(conta, dict) and conta.get("slot") == int(slot_id):
+            return conta
+    return {}
+
+
 def resolve_slot_proxy(slot_id: int, override_proxy_url: str = "", proxy_mode: Optional[str] = None) -> Dict[str, Any]:
-    """Fail-closed proxy resolver for a slot."""
+    """Fail-closed proxy resolver for a slot.
+
+    Anti-rotação: override com host:porta diferente do configurado é erro,
+    salvo MOTOR_V5_PERMITIR_TROCA_PROXY=1 (só setup de conta nova).
+    Proxy em quarentena (queimado) é erro fail-closed. expected_ip real
+    vem do cfg ou, se cfg traz loopback/vazio (cadeia local), do
+    MAPA-CONTAS (contas[].ip_saida do slot).
+    """
     slots = load_slots()
     cfg = dict(slots.get(str(int(slot_id))) or {})
     mode = (proxy_mode or cfg.get("proxy_mode") or "proxy").strip().lower()
     require_proxy = (os.environ.get("V5_REQUIRE_PROXY", "true").strip().lower() != "false")
 
-    raw_url = (override_proxy_url or cfg.get("proxy_url") or os.environ.get("V5_PROXY_URL") or "").strip()
+    configurado = (cfg.get("proxy_url") or os.environ.get("V5_PROXY_URL") or "").strip()
+    override = (override_proxy_url or "").strip()
+    if override and configurado and os.environ.get(
+        "MOTOR_V5_PERMITIR_TROCA_PROXY", ""
+    ).strip() != "1":
+        validar_sem_rotacao(slot_id, configurado, override)
+
+    raw_url = (override or configurado).strip()
     if mode == "clean" and not require_proxy:
         return {"proxy_mode": "clean", "url": "", "host": "", "port": 0, "expected_ip": ""}
 
@@ -86,16 +153,35 @@ def resolve_slot_proxy(slot_id: int, override_proxy_url: str = "", proxy_mode: O
         )
 
     parsed = parse_proxy_url(raw_url)
-    expected_ip = (cfg.get("expected_ip") or parsed["host"]).strip()
+    mapa = _mapa_contas_slot(slot_id)
+    expected_cfg = str(cfg.get("expected_ip") or "").strip()
+    if _ip_real(expected_cfg):
+        expected_ip = expected_cfg
+    elif _ip_real(str(mapa.get("ip_saida") or "")):
+        expected_ip = str(mapa["ip_saida"]).strip()
+    else:
+        expected_ip = expected_cfg
+
+    if proxy_em_quarentena(f"{parsed['host']}:{parsed['port']}") or (
+        _ip_real(expected_ip) and proxy_em_quarentena(expected_ip)
+    ):
+        raise RuntimeError(
+            f"FAIL_CLOSED_PROXY_QUARENTENA: proxy/IP esperado do slot "
+            f"#{slot_id} consta queimado na quarentena. Proxy queimado "
+            "nunca vai para social; pool social e exclusivo."
+        )
+
     return {
         **parsed,
         "proxy_mode": "proxy",
         "expected_ip": expected_ip,
+        "timezone": cfg.get("timezone") or mapa.get("timezone") or "America/Sao_Paulo",
+        "locale": cfg.get("locale") or "pt-BR",
     }
 
 
 def verify_proxy_exit(proxy_url: str, expected_ip: str = "", timeout: float = 12.0) -> Dict[str, Any]:
-    """Verify live exit IP through the proxy via api.ipify.org."""
+    """Mede o IP de saída pelo proxy e ASSERTE igualdade com o esperado."""
     t0 = time.time()
     try:
         with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True) as client:
@@ -107,9 +193,7 @@ def verify_proxy_exit(proxy_url: str, expected_ip: str = "", timeout: float = 12
 
     if not exit_ip:
         raise RuntimeError("FAIL_CLOSED_EMPTY_EXIT_IP")
-    if expected_ip and exit_ip != expected_ip:
-        # Webshare proxies sometimes exit on a different subnet IP than gateway host; record both
-        pass
+    assert_exit_ip(exit_ip, expected_ip)
     return {
         "ok": True,
         "exit_ip": exit_ip,

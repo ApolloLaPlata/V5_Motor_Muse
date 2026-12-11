@@ -1,0 +1,30 @@
+{
+  "nota": "Os 4 proxies do notebook do farm (contas Huntera com HTTP 403 permanente em 2026-12-09) estao queimados. Os IPs exatos NAO sao conhecidos neste repo (ip_porta null de proposito — nao inventar); preencher ip_porta quando identificados no PC/mapa, sem credencial. Entrada com ip_porta null nao casa em proxy_em_quarentena().",
+  "proxies": [
+    {
+      "ip_porta": null,
+      "origem": "notebook do farm RMT/Huntera (403 permanente 2026-12-09)",
+      "posicao": 1,
+      "status": "queimado"
+    },
+    {
+      "ip_porta": null,
+      "origem": "notebook do farm RMT/Huntera (403 permanente 2026-12-09)",
+      "posicao": 2,
+      "status": "queimado"
+    },
+    {
+      "ip_porta": null,
+      "origem": "notebook do farm RMT/Huntera (403 permanente 2026-12-09)",
+      "posicao": 3,
+      "status": "queimado"
+    },
+    {
+      "ip_porta": null,
+      "origem": "notebook do farm RMT/Huntera (403 permanente 2026-12-09)",
+      "posicao": 4,
+      "status": "queimado"
+    }
+  ],
+  "regra": "Proxy queimado (ligado a conta banida/restringida em qualquer plataforma) NUNCA vai para conta social, para sempre. Pool social e exclusivo: proxy que serviu farm/scraping/notebook banido nao entra em canal. A plataforma pune a rede, nao so a conta (licao RMT/Huntera, analise 2026-12-11 §2)."
+}
