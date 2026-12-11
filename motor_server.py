@@ -280,13 +280,24 @@ def _ensure_chain(slot_id: int, proxy_url: str) -> None:
         )
 
 
+async def _goto_verified(page, url: str) -> None:
+    """Navega e garante que a página saiu do about:blank. Se a navegação
+    não pegar (ex.: Chrome recém-lançado), tenta de novo uma vez."""
+    await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+    try:
+        if page.url in ("about:blank", ""):
+            await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+    except Exception:
+        pass
+
+
 async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "", proxy_mode: Optional[str] = None) -> Dict[str, Any]:
     async with _LOCK:
         existing = _SLOTS.get(slot_id)
         if existing:
             page = _pick_page(existing["context"])
             if url and url != "about:blank":
-                await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                await _goto_verified(page, url)
             return {
                 "status": "OK",
                 "accountId": slot_id,
@@ -352,7 +363,7 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         await ctx.add_init_script(build_stealth_init_script(fp))
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         if url and url != "about:blank":
-            await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+            await _goto_verified(page, url)
 
         _SLOTS[slot_id] = {
             "accountId": slot_id,
@@ -591,13 +602,34 @@ async def api_upload(req: UploadReq):
     return {"status": "OK", "uploaded": req.file_paths}
 
 
+async def _screenshot_with_retry(page, **kwargs):
+    """Screenshot com timeout curto e uma tentativa extra. Em página pesada
+    (ex.: tela ao vivo do Emuly) o screenshot pode exceder o timeout do
+    Playwright; em vez de estourar 500 com traceback, tenta de novo uma vez
+    e, se persistir, devolve 503 claro para o chamador tentar de novo."""
+    import asyncio as _asyncio
+
+    last_exc = None
+    for attempt in (1, 2):
+        try:
+            return await page.screenshot(timeout=15000, **kwargs)
+        except PlaywrightTimeoutError as e:
+            last_exc = e
+            if attempt == 1:
+                await _asyncio.sleep(1)
+    raise HTTPException(
+        status_code=503,
+        detail="screenshot temporariamente indisponivel — pagina pesada; tente de novo em alguns segundos",
+    )
+
+
 @app.post("/api/agent/screenshot")
 async def api_screenshot(accountId: int = Query(1), full_page: bool = Query(False)):
     if accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{accountId} nao esta aberto")
     page = _pick_page(_SLOTS[accountId]["context"])
     out = SCREENSHOTS_DIR / f"slot_{accountId}_{int(time.time())}.png"
-    raw = await page.screenshot(path=str(out), full_page=full_page)
+    raw = await _screenshot_with_retry(page, path=str(out), full_page=full_page)
     return {
         "status": "OK",
         "path": str(out),
@@ -723,7 +755,7 @@ async def api_screenshot_b64(accountId: int = Query(1)):
     # e a transferencia drasticamente, com nitidez de texto preservada
     # em q72 — a digitaçao e a rolagem param de disputar CPU/rede com
     # a captura. O campo "mime" diz ao cliente o formato real.
-    raw = await page.screenshot(type="jpeg", quality=72)
+    raw = await _screenshot_with_retry(page, type="jpeg", quality=72)
     vp = page.viewport_size or {"width": 0, "height": 0}
     return {
         "status": "OK",
