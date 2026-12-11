@@ -3,10 +3,14 @@
 
 import asyncio
 import base64
+import functools
 import hashlib
+import html as _html
 import json
 import os
 import random
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -67,11 +71,57 @@ def _sanitize_bloated_preferences(chrome_dir: Path) -> None:
         print(f"[motor-v5] saneamento de Preferences falhou: {exc}", flush=True)
 
 
+_XVFB_PROC: Optional[subprocess.Popen] = None
+
+
+def _ensure_display() -> None:
+    """Garante DISPLAY para o Chrome headed (MOTOR_V5_HEADLESS=false).
+
+    Bug real (2026-12-11): start.sh manual não tinha display (só o run.sh
+    do systemd usa xvfb-run); o Chrome headed morria na largada e o
+    selenium só desistia ~60s depois com 'cannot connect to chrome'.
+    Sem DISPLAY, sobe um Xvfb próprio (primeiro display livre 99-120) e
+    aponta o processo para ele. Sem Xvfb instalado, erro claro e rápido
+    em vez de 60s de timeout opaco.
+    """
+    global _XVFB_PROC
+    if os.environ.get("DISPLAY"):
+        return
+    if _XVFB_PROC is not None and _XVFB_PROC.poll() is None:
+        return
+    xvfb = shutil.which("Xvfb")
+    if not xvfb:
+        raise RuntimeError(
+            "SEM_DISPLAY: MOTOR_V5_HEADLESS=false mas nao ha DISPLAY nem Xvfb "
+            "instalado. Instale o xvfb ou use MOTOR_V5_HEADLESS=true."
+        )
+    for num in range(99, 121):
+        if Path(f"/tmp/.X11-unix/X{num}").exists() or Path(f"/tmp/.X{num}-lock").exists():
+            continue
+        proc = subprocess.Popen(
+            [xvfb, f":{num}", "-screen", "0", "1920x1200x24"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        for _ in range(50):
+            if Path(f"/tmp/.X11-unix/X{num}").exists():
+                os.environ["DISPLAY"] = f":{num}"
+                _XVFB_PROC = proc
+                print(f"[motor-v5] Xvfb proprio em DISPLAY=:{num} (Chrome headed sem display)", flush=True)
+                return
+            if proc.poll() is not None:
+                break
+            time.sleep(0.1)
+    raise RuntimeError("SEM_DISPLAY: Xvfb nao subiu em nenhum display 99-120.")
+
+
 def _launch_uc_chrome(slot_id: int, chrome_dir: Path, fp: Dict[str, Any], fwd_url: str, headless: bool):
     """Lança o Chrome real via undetected-chromedriver (síncrono; rodar em thread).
     Retorna (driver, cdp_port). O driver precisa ser guardado para fechar depois."""
     import undetected_chromedriver as uc
 
+    if not headless:
+        _ensure_display()
     _sanitize_bloated_preferences(chrome_dir)
     cdp_port = _UC_CDP_PORT_BASE + slot_id
     opts = uc.ChromeOptions()
@@ -137,6 +187,78 @@ app = FastAPI(title="Motor V5 Linux (Muse VM)", version="1.4.0")
 _PW: Optional[Playwright] = None
 _SLOTS: Dict[int, Dict[str, Any]] = {}
 _LOCK = asyncio.Lock()
+# Lock por slot: serializa as operacoes que mexem na pagina (navegar,
+# clicar, digitar, resize, captura). Sem ele, dois clientes (janela +
+# agente) intercalam comandos no meio um do outro e disputam o viewport
+# em silencio; a criacao da sessao CDP tambem corria em dobro.
+_OP_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _op_lock(slot_id: int) -> asyncio.Lock:
+    lock = _OP_LOCKS.get(int(slot_id))
+    if lock is None:
+        lock = asyncio.Lock()
+        _OP_LOCKS[int(slot_id)] = lock
+    return lock
+
+
+def _serialized(fn):
+    """Serializa operacoes de pagina por slot (dois clientes nao intercalam)."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        slot_id = kwargs.get("accountId")
+        if slot_id is None and args:
+            slot_id = getattr(args[0], "accountId", 1)
+        async with _op_lock(int(slot_id or 1)):
+            return await fn(*args, **kwargs)
+
+    return wrapper
+
+
+class SlotMortoError(RuntimeError):
+    """Slot registrado mas Chrome/contexto morreu (zumbi). Reabrir resolve."""
+
+
+def _sanitize_error(exc: Any, limite: int = 300) -> str:
+    """Mensagem de erro curta e sem credencial/stacktrace para a API.
+
+    O selenium devolve stacktrace com enderecos hex; o httpx pode ecoar a
+    URL do proxy com usuario:senha. Nada disso vai para o cliente/log.
+    """
+    texto = str(exc or "").strip()
+    texto = re.sub(r"(://)[^/@\s]+@", r"\1***@", texto)
+    linhas = [l.strip() for l in texto.splitlines() if l.strip()]
+    uteis = [l for l in linhas if not l.startswith("#") and "Stacktrace" not in l]
+    return (" ".join(uteis) if uteis else texto)[:limite]
+
+
+def _viewport_real(*candidatos: Any) -> Dict[str, int]:
+    """Primeiro viewport com dimensoes > 0; {0,0} se nenhum presta.
+
+    Bug do 0x0: page.viewport_size de contexto via CDP volta {0,0} depois
+    de navegar e vencia o viewport real guardado na telemetria.
+    """
+    for cand in candidatos:
+        if isinstance(cand, dict):
+            w = int(cand.get("width") or 0)
+            h = int(cand.get("height") or 0)
+            if w > 0 and h > 0:
+                return {"width": w, "height": h}
+    return {"width": 0, "height": 0}
+
+
+def _slot_alive(info: Optional[Dict[str, Any]]) -> bool:
+    """True se o slot tem aba aberta de verdade (nao e zumbi)."""
+    if not info:
+        return False
+    try:
+        browser = info.get("browser")
+        if browser is not None and not browser.is_connected():
+            return False
+        return any(not p.is_closed() for p in info["context"].pages)
+    except Exception:
+        return False
 
 # Telemetria real da VM. O amostrador lê /proc uma vez por segundo e guarda
 # três minutos de histórico para os sparklines da janela. CPU é calculada
@@ -207,6 +329,11 @@ class ResizeReq(BaseModel):
     accountId: int = 1
     width: int = 1440
     height: int = 900
+    # Identidade do cliente (janela/agente) para o lease de viewport:
+    # quem redimensiona com client_id segura o viewport por 15s; outro
+    # client_id pedindo tamanho diferente recebe 409 em vez de disputar
+    # em silencio. Sem client_id = comportamento legado (sempre aplica).
+    client_id: Optional[str] = None
 
 
 class UploadReq(BaseModel):
@@ -243,7 +370,10 @@ def _pick_page(ctx: BrowserContext) -> Page:
     for p in reversed(ctx.pages):
         if not p.is_closed():
             return p
-    raise RuntimeError("Nenhuma aba aberta neste slot")
+    raise SlotMortoError(
+        "SLOT_MORTO: nenhuma aba aberta neste slot (Chrome caiu ou foi "
+        "fechado). Reabra com POST /api/command/start."
+    )
 
 
 def _visible_locator(page: Page, selector: str):
@@ -383,23 +513,35 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
             "freio": freio,
         }
     tel = info.get("telemetry") or {}
+    vivo = _slot_alive(info)
     try:
         page = _pick_page(info["context"])
         url = page.url
-        viewport = page.viewport_size or tel.get("viewport") or {}
+        # Telemetria (innerWidth conferido) vence; viewport_size do CDP
+        # volta {0,0} apos navegar e nao pode apagar o tamanho real.
+        viewport = _viewport_real(tel.get("viewport"), page.viewport_size)
     except Exception:
         url = tel.get("url") or ""
-        viewport = tel.get("viewport") or {}
+        viewport = _viewport_real(tel.get("viewport"))
     shot_times = list(tel.get("screenshot_times") or [])
     capture_fps: Optional[float] = None
-    if len(shot_times) >= 2 and shot_times[-1] > shot_times[0]:
+    # FPS velho nao finge vivo: sem captura nos ultimos 10s, volta null.
+    if (
+        len(shot_times) >= 2
+        and shot_times[-1] > shot_times[0]
+        and time.time() - shot_times[-1] <= 10
+    ):
         capture_fps = round((len(shot_times) - 1) / (shot_times[-1] - shot_times[0]), 2)
     history = tel.get("history") or []
     history_index = int(tel.get("history_index") or 0)
     return {
         "accountId": slot_id,
         "account_name": cfg.get("name"),
-        "running": True,
+        # Zumbi nao finge vivo: Chrome morto = running False + dead True
+        # (os ultimos valores conhecidos vao marcados como stale).
+        "running": vivo,
+        "dead": not vivo,
+        "stale": not vivo,
         "url": url,
         "title": tel.get("title"),
         "exit_ip": info.get("exit_ip"),
@@ -411,10 +553,9 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
         "loading": bool(tel.get("loading")),
         "can_go_back": history_index > 0,
         "can_go_forward": history_index < len(history) - 1,
-        "viewport": {
-            "width": int(viewport.get("width") or 0),
-            "height": int(viewport.get("height") or 0),
-        },
+        "viewport": viewport,
+        "viewport_owner": info.get("viewport_owner"),
+        "viewport_generation": int(info.get("viewport_generation") or 0),
         "uptime_sec": round(time.time() - info["started_at"], 1),
         "last_navigation_ms": tel.get("last_navigation_ms"),
         "last_navigation_at": tel.get("last_navigation_at"),
@@ -434,10 +575,16 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
 
 def _telemetry_payload(slot_id: int = 1, include_history: bool = True, since: float = 0) -> Dict[str, Any]:
     _ensure_telemetry_sampler()
+    sampled_at = (_MACHINE_LATEST or {}).get("t")
+    sample_age = round(time.time() - sampled_at, 2) if sampled_at else None
     payload: Dict[str, Any] = {
         "status": "OK",
         "online": True,
-        "sampled_at": (_MACHINE_LATEST or {}).get("t"),
+        "sampled_at": sampled_at,
+        # Numero velho nao finge vivo: idade da amostra + flag de stale
+        # (amostrador e de 1s; >3s = algo travou).
+        "sample_age_sec": sample_age,
+        "stale": sample_age is None or sample_age > 3,
         "machine": _MACHINE_LATEST,
         "slot": _slot_telemetry(slot_id),
     }
@@ -446,7 +593,7 @@ def _telemetry_payload(slot_id: int = 1, include_history: bool = True, since: fl
     return payload
 
 
-def _new_slot_telemetry(url: str = "") -> Dict[str, Any]:
+def _new_slot_telemetry(url: str = "", viewport: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {
         "url": url,
         "title": None,
@@ -466,7 +613,7 @@ def _new_slot_telemetry(url: str = "") -> Dict[str, Any]:
         "last_frame_at": None,
         "last_frame_hash": None,
         "last_interaction_at": None,
-        "viewport": {},
+        "viewport": _viewport_real(viewport),
     }
 
 
@@ -563,30 +710,40 @@ async def _record_page_timing(slot_id: int, page: Page) -> None:
     if not info:
         return
     tel = info.setdefault("telemetry", _new_slot_telemetry())
+    # Coleta de timing com teto: em pagina pesada o evaluate ja segurou a
+    # resposta da navegacao por ~1,7s alem do tempo de navegar.
     try:
-        timing = await page.evaluate(
-            """() => {
-              const nav = performance.getEntriesByType('navigation')[0];
-              if (!nav) return null;
-              return {
-                response_ms: nav.responseStart > 0 ? Math.round(nav.responseStart) : null,
-                load_ms: nav.domContentLoadedEventEnd > 0
-                  ? Math.round(nav.domContentLoadedEventEnd) : null
-              };
-            }"""
+        timing = await asyncio.wait_for(
+            page.evaluate(
+                """() => {
+                  const nav = performance.getEntriesByType('navigation')[0];
+                  if (!nav) return null;
+                  return {
+                    response_ms: nav.responseStart > 0 ? Math.round(nav.responseStart) : null,
+                    load_ms: nav.domContentLoadedEventEnd > 0
+                      ? Math.round(nav.domContentLoadedEventEnd) : null,
+                    iw: innerWidth, ih: innerHeight
+                  };
+                }"""
+            ),
+            timeout=2.0,
         )
         if isinstance(timing, dict):
             tel["page_response_ms"] = timing.get("response_ms")
             tel["page_load_ms"] = timing.get("load_ms")
+            vp = _viewport_real({"width": timing.get("iw"), "height": timing.get("ih")})
+            if vp["width"] > 0:
+                tel["viewport"] = vp
     except Exception:
         tel["page_response_ms"] = None
         tel["page_load_ms"] = None
     try:
-        tel["title"] = await page.title()
+        tel["title"] = await asyncio.wait_for(page.title(), timeout=2.0)
     except Exception:
         pass
     tel["url"] = page.url
-    tel["viewport"] = page.viewport_size or {}
+    # Nunca sobrescrever o viewport real com o {0,0} do viewport_size CDP.
+    tel["viewport"] = _viewport_real(tel.get("viewport"), page.viewport_size)
     _record_history(slot_id, page.url)
 
 
@@ -623,9 +780,11 @@ async def _refresh_slot_state(slot_id: int) -> None:
 async def _navigate_timed(slot_id: int, page: Page, action: str, url: str = "") -> Dict[str, Any]:
     info = _SLOTS.get(slot_id)
     tel = info.setdefault("telemetry", _new_slot_telemetry()) if info else _new_slot_telemetry()
-    if action == "goto" and url and url != "about:blank":
-        # Freio ativo recusa navegar (about:blank sempre liberado p/
-        # estacionar a janela). Erro claro: FREIO_ATIVO.
+    if not (action == "goto" and url == "about:blank"):
+        # Freio ativo recusa navegar — inclusive voltar/avancar/recarregar
+        # (recarregar batia de novo no host bloqueado e furava o freio;
+        # provado em simulacao local 403). about:blank sempre liberado p/
+        # estacionar a janela. Erro claro: FREIO_ATIVO.
         verificar_liberado(slot_id)
     tel["loading"] = True
     tel["last_error"] = None
@@ -782,7 +941,8 @@ async def _goto_verified(page, url: str) -> None:
         pass
 
 
-async def _apply_viewport(slot_id: int, page: Page, width: int, height: int) -> Dict[str, int]:
+async def _apply_viewport(slot_id: int, page: Page, width: int, height: int,
+                          client_id: Optional[str] = None) -> Dict[str, int]:
     """Aplica o viewport via CDP e confere o innerWidth real.
 
     page.set_viewport_size() NÃO muda o innerWidth de uma página vinda do
@@ -797,14 +957,18 @@ async def _apply_viewport(slot_id: int, page: Page, width: int, height: int) -> 
         cdp = await info["context"].new_cdp_session(page)
         info["cdp_session"] = cdp
     actual = {"width": width, "height": height}
-    for _ in range(2):
+    # mobile=true em pagina SEM meta viewport (new-tab, paginas simples)
+    # cai no layout padrao de 980px (390x718 -> 980x1805 provado): se o
+    # tamanho nao pegar, tenta de novo com mobile=false antes de desistir.
+    tentativas = [int(width) <= 600, False] if int(width) <= 600 else [False, False]
+    for mobile in tentativas:
         await cdp.send(
             "Emulation.setDeviceMetricsOverride",
             {
                 "width": int(width),
                 "height": int(height),
                 "deviceScaleFactor": 1,
-                "mobile": int(width) <= 600,
+                "mobile": mobile,
             },
         )
         await asyncio.sleep(0.05)
@@ -817,12 +981,50 @@ async def _apply_viewport(slot_id: int, page: Page, width: int, height: int) -> 
             break
     tel = info.setdefault("telemetry", _new_slot_telemetry(page.url))
     tel["viewport"] = actual
+    # Lease/geracao: cliente detecta que outro assumiu o viewport.
+    info["viewport_generation"] = int(info.get("viewport_generation") or 0) + 1
+    if client_id:
+        info["viewport_owner"] = client_id
+        info["viewport_lease_until"] = time.time() + 15
     return actual
+
+
+async def _cleanup_slot(item: Dict[str, Any]) -> None:
+    """Fecha CDP/contexto/browser/driver de um slot, tolerando morto."""
+    try:
+        cdp = item.get("cdp_session")
+        if cdp:
+            await asyncio.wait_for(cdp.detach(), timeout=5)
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(item["context"].close(), timeout=10)
+    except Exception:
+        pass
+    try:
+        browser = item.get("browser")
+        if browser:
+            await asyncio.wait_for(browser.close(), timeout=10)
+    except Exception:
+        pass
+    try:
+        uc_driver = item.get("uc_driver")
+        if uc_driver:
+            await asyncio.wait_for(asyncio.to_thread(uc_driver.quit), timeout=15)
+    except Exception:
+        pass
 
 
 async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "", proxy_mode: Optional[str] = None) -> Dict[str, Any]:
     async with _LOCK:
         existing = _SLOTS.get(slot_id)
+        if existing and not _slot_alive(existing):
+            # Auto-cura do zumbi: Chrome morreu mas o slot ficou registrado
+            # (start devolvia 'nenhuma aba' para sempre). Limpa e reabre.
+            print(f"[motor-v5] slot #{slot_id} zumbi detectado no start; limpando e reabrindo", flush=True)
+            _SLOTS.pop(slot_id, None)
+            await _cleanup_slot(existing)
+            existing = None
         if existing:
             page = _pick_page(existing["context"])
             existing.setdefault("telemetry", _new_slot_telemetry(page.url))
@@ -891,7 +1093,16 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         uc_driver, cdp_port = await asyncio.to_thread(
             _launch_uc_chrome, slot_id, chrome_dir, fp, fwd_url, headless
         )
-        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+        try:
+            browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+        except Exception:
+            # Sem limpeza, o Chrome orfao segurava perfil+porta CDP e toda
+            # reabertura seguinte falhava do mesmo jeito.
+            try:
+                await asyncio.to_thread(uc_driver.quit)
+            except Exception:
+                pass
+            raise
         if browser.contexts:
             ctx = browser.contexts[0]
         else:
@@ -924,7 +1135,7 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             "proxy_verified_at": proxy_verified_at,
             "fingerprint": fp,
             "started_at": time.time(),
-            "telemetry": _new_slot_telemetry(page.url),
+            "telemetry": _new_slot_telemetry(page.url, viewport=fp.get("viewport")),
             "telemetry_attached": True,
             "cdp_session": None,
         }
@@ -968,29 +1179,29 @@ async def _stop_slot(slot_id: int) -> Dict[str, Any]:
         item = _SLOTS.pop(slot_id, None)
         if not item:
             return {"status": "OK", "accountId": slot_id, "was_running": False}
-        try:
-            cdp = item.get("cdp_session")
-            if cdp:
-                await cdp.detach()
-        except Exception:
-            pass
-        try:
-            await item["context"].close()
-        except Exception:
-            pass
-        try:
-            browser = item.get("browser")
-            if browser:
-                await browser.close()
-        except Exception:
-            pass
-        try:
-            uc_driver = item.get("uc_driver")
-            if uc_driver:
-                await asyncio.to_thread(uc_driver.quit)
-        except Exception:
-            pass
+        await _cleanup_slot(item)
         return {"status": "OK", "accountId": slot_id, "stopped": True}
+
+
+# Erros sempre JSON curto (nunca 500 texto puro com traceback no log):
+# freio = 409, slot morto = 409, erro de pagina/Playwright = 502.
+@app.exception_handler(FreioAtivoError)
+async def _handler_freio(_req, exc: FreioAtivoError):
+    return JSONResponse(status_code=409, content={"detail": _sanitize_error(exc, 500)})
+
+
+@app.exception_handler(SlotMortoError)
+async def _handler_slot_morto(_req, exc: SlotMortoError):
+    return JSONResponse(status_code=409, content={"detail": _sanitize_error(exc, 500)})
+
+
+@app.exception_handler(Exception)
+async def _handler_generico(_req, exc: Exception):
+    print(f"[motor-v5] erro nao tratado: {_sanitize_error(exc)}", flush=True)
+    return JSONResponse(
+        status_code=502,
+        content={"detail": _sanitize_error(exc) or exc.__class__.__name__},
+    )
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1004,8 +1215,8 @@ async def dashboard():
             cur_url = "closed"
         cards.append(
             f"<div style='border:1px solid #334155;padding:12px;border-radius:10px;background:#0f172a;margin:8px 0'>"
-            f"<b>Slot #{sid}</b> | Exit IP: <code>{info['exit_ip']}</code> | Proxy: <code>{info['proxy_host']}</code><br/>"
-            f"URL: <code>{cur_url}</code> | Identidade: <small>{info['fingerprint'].get('identity_mode', 'native_coherent')}</small></div>"
+            f"<b>Slot #{sid}</b> | Exit IP: <code>{_html.escape(str(info['exit_ip']))}</code> | Proxy: <code>{_html.escape(str(info['proxy_host']))}</code><br/>"
+            f"URL: <code>{_html.escape(str(cur_url))}</code> | Identidade: <small>{_html.escape(str(info['fingerprint'].get('identity_mode', 'native_coherent')))}</small></div>"
         )
     body = "".join(cards) or "<p>Nenhum slot aberto no momento. Use <code>motor_cli.py open --slot 1</code>.</p>"
     return f"<html><body style='background:#020617;color:#e2e8f0;font-family:sans-serif;padding:24px'><h2>Motor V5 Linux (Muse VM :5055)</h2>{body}</body></html>"
@@ -1019,7 +1230,9 @@ async def api_status(accountId: int = Query(1)):
         "engine": "Motor V5 Linux (Playwright + Anti-Detect + Fail-Closed Proxy)",
         "version": app.version,
         "port": int(os.environ.get("MOTOR_V5_PORT", "5055")),
-        "active_slots": sorted(_SLOTS.keys()),
+        # Zumbi fora dos ativos (numero velho nao finge vivo).
+        "active_slots": sorted(s for s, i in _SLOTS.items() if _slot_alive(i)),
+        "dead_slots": sorted(s for s, i in _SLOTS.items() if not _slot_alive(i)),
         "configured_slots": sorted(int(k) for k in load_slots().keys() if str(k).isdigit()),
         "telemetry": _telemetry_payload(accountId, include_history=False),
     }
@@ -1059,7 +1272,23 @@ async def _autostart_slots():
         try:
             await _start_slot(sid, url=url or "about:blank")
         except Exception as exc:
-            print(f"[motor-v5] autostart slot #{sid} falhou (fail-closed): {exc}", flush=True)
+            print(f"[motor-v5] autostart slot #{sid} falhou (fail-closed): {_sanitize_error(exc)}", flush=True)
+
+
+@app.on_event("shutdown")
+async def _shutdown_limpo():
+    """Desligar o servidor nao deixa Chrome/cadeia orfaos segurando
+    perfil, porta CDP e porta da cadeia (orfaos provados em auditoria)."""
+    for sid, item in list(_SLOTS.items()):
+        _SLOTS.pop(sid, None)
+        await _cleanup_slot(item)
+    for sid, proc in list(_CHAINS.items()):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+    _CHAINS.clear()
 
 
 @app.get("/api/agent/fleet")
@@ -1097,10 +1326,13 @@ async def api_freio_liberar(req: FreioLiberarReq):
 async def api_verify_proxy(accountId: int = Query(1), proxy_url: str = Query("")):
     try:
         p = resolve_slot_proxy(accountId, override_proxy_url=proxy_url)
+        # Pre-voo frio: sobe a cadeia local igual ao start (antes, verify
+        # com a cadeia desligada falhava embora o open funcionasse).
+        await asyncio.to_thread(_ensure_chain, accountId, p["url"])
         res = await asyncio.to_thread(verify_proxy_exit, p["url"], p["expected_ip"], 12.0)
         return {"accountId": accountId, "proxy_host": f"{p['host']}:{p['port']}", **res}
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+        raise HTTPException(status_code=502, detail=_sanitize_error(exc))
 
 
 @app.post("/api/command/start")
@@ -1111,8 +1343,10 @@ async def api_start(req: Optional[StartReq] = None, id: int = Query(1), url: str
     pmode = req.proxy_mode if req else None
     try:
         return await _start_slot(sid, url=target, proxy_url=prx, proxy_mode=pmode)
+    except FreioAtivoError:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=_sanitize_error(exc))
 
 
 @app.post("/api/command/stop")
@@ -1122,26 +1356,26 @@ async def api_stop(id: int = Query(1)):
 
 @app.post("/api/agent/navigate")
 async def api_navigate(req: NavigateReq):
-    if req.accountId not in _SLOTS:
+    if req.accountId not in _SLOTS or not _slot_alive(_SLOTS[req.accountId]):
+        # Slot ausente ou zumbi: (re)abre ja navegando (auto-cura).
         started = await _start_slot(req.accountId, url=req.url)
         return {**started, "action": "goto", "moved": True}
-    page = _pick_page(_SLOTS[req.accountId]["context"])
-    try:
+    async with _op_lock(req.accountId):
+        page = _pick_page(_SLOTS[req.accountId]["context"])
         return await _navigate_timed(req.accountId, page, "goto", req.url)
-    except FreioAtivoError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
 
 
 async def _nav_action(req: NavActionReq, action: str):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
-    page = _pick_page(_SLOTS[req.accountId]["context"])
-    try:
-        return await _navigate_timed(req.accountId, page, action)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
+    async with _op_lock(req.accountId):
+        page = _pick_page(_SLOTS[req.accountId]["context"])
+        try:
+            return await _navigate_timed(req.accountId, page, action)
+        except (HTTPException, FreioAtivoError, SlotMortoError):
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=_sanitize_error(exc))
 
 
 @app.post("/api/agent/back")
@@ -1185,6 +1419,7 @@ async def api_eval_frame(req: EvalFrameReq):
 
 
 @app.post("/api/agent/click")
+@_serialized
 async def api_click(req: ClickReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
@@ -1211,6 +1446,7 @@ async def api_click(req: ClickReq):
 
 
 @app.post("/api/agent/type")
+@_serialized
 async def api_type(req: TypeReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
@@ -1222,12 +1458,13 @@ async def api_type(req: TypeReq):
         except PlaywrightTimeoutError:
             raise HTTPException(status_code=408, detail=f"Elemento nao ficou visivel em 10s: {req.selector}")
         await loc.click()
-        if req.clear_first:
-            # Limpeza por teclado (Ctrl+A + Backspace): funciona em qualquer
-            # tipo de input (text, password, search) sem depender de fill(),
-            # que falha em alguns campos controlados por frameworks.
-            await page.keyboard.press("ControlOrMeta+a")
-            await page.keyboard.press("Backspace")
+    if req.clear_first:
+        # Limpeza por teclado (Ctrl+A + Backspace): funciona em qualquer
+        # tipo de input (text, password, search) sem depender de fill(),
+        # que falha em alguns campos controlados por frameworks. Sem
+        # seletor, limpa o campo focado (antes era ignorado em silencio).
+        await page.keyboard.press("ControlOrMeta+a")
+        await page.keyboard.press("Backspace")
     delay = random.randint(35, 95) if req.human else 0
     await page.keyboard.type(req.text, delay=delay)
     _mark_interaction(req.accountId)
@@ -1235,6 +1472,7 @@ async def api_type(req: TypeReq):
 
 
 @app.post("/api/agent/upload")
+@_serialized
 async def api_upload(req: UploadReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
@@ -1268,6 +1506,7 @@ async def _screenshot_with_retry(page, **kwargs):
 
 
 @app.post("/api/agent/screenshot")
+@_serialized
 async def api_screenshot(accountId: int = Query(1), full_page: bool = Query(False)):
     if accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{accountId} nao esta aberto")
@@ -1283,6 +1522,7 @@ async def api_screenshot(accountId: int = Query(1), full_page: bool = Query(Fals
 
 
 @app.post("/api/agent/key")
+@_serialized
 async def api_key(req: KeyReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
@@ -1335,6 +1575,7 @@ _SCROLL_FALLBACK_SCRIPT = """(() => {
 
 
 @app.post("/api/agent/scroll")
+@_serialized
 async def api_scroll(req: ScrollReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
@@ -1381,13 +1622,35 @@ async def api_scroll(req: ScrollReq):
 
 
 @app.post("/api/agent/resize")
+@_serialized
 async def api_resize(req: ResizeReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
-    page = _pick_page(_SLOTS[req.accountId]["context"])
+    info = _SLOTS[req.accountId]
+    page = _pick_page(info["context"])
     w = max(240, min(2560, int(req.width)))
     h = max(240, min(1600, int(req.height)))
-    actual = await _apply_viewport(req.accountId, page, w, h)
+    # Lease de viewport: outro cliente segurando o tamanho = 409 claro,
+    # nao disputa silenciosa (janela vs agente redimensionando juntos).
+    owner = info.get("viewport_owner")
+    if (
+        req.client_id
+        and owner
+        and owner != req.client_id
+        and time.time() < float(info.get("viewport_lease_until") or 0)
+    ):
+        atual = _viewport_real((info.get("telemetry") or {}).get("viewport"))
+        if atual != {"width": w, "height": h}:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"VIEWPORT_EM_USO: viewport do slot #{req.accountId} "
+                    f"segurado por outro cliente ({atual['width']}x{atual['height']}); "
+                    "tente de novo em alguns segundos."
+                ),
+            )
+    actual = await _apply_viewport(req.accountId, page, w, h, client_id=req.client_id)
+    bateu = actual == {"width": w, "height": h}
     return {
         "status": "OK",
         "accountId": req.accountId,
@@ -1395,6 +1658,14 @@ async def api_resize(req: ResizeReq):
         "height": actual["height"],
         "requested_width": w,
         "requested_height": h,
+        # Tamanhos pequenos demais nao pegam no Chrome (240 -> 960
+        # provado): divergencia vai explicita, nao silenciosa.
+        "viewport_ok": bateu,
+        "aviso": None if bateu else (
+            f"viewport pedido {w}x{h} nao pegou; real {actual['width']}x{actual['height']}"
+        ),
+        "viewport_owner": info.get("viewport_owner"),
+        "viewport_generation": int(info.get("viewport_generation") or 0),
     }
 
 
@@ -1452,6 +1723,7 @@ async def _capture_jpeg(accountId: int, page: Page, quality: int, scale: float) 
 
 
 @app.post("/api/agent/screenshot_b64")
+@_serialized
 async def api_screenshot_b64(
     accountId: int = Query(1),
     quality: int = Query(72),

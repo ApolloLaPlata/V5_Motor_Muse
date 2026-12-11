@@ -18,21 +18,26 @@ cd "$DIR"
 # se houver (não depende de aviso no mural; best-effort, não bloqueia).
 bash "$DIR/update.sh" || true
 
-# Variaveis ja exportadas no ambiente vencem o .env (ex.: teste com
-# MOTOR_V5_AUTOSTART_SLOTS= vazio nao abre slot nenhum, sem editar o .env).
-_ENV_AUTOSTART_SET="${MOTOR_V5_AUTOSTART_SLOTS+x}"
-_ENV_AUTOSTART="${MOTOR_V5_AUTOSTART_SLOTS:-}"
-_ENV_PORT_SET="${MOTOR_V5_PORT+x}"
-_ENV_PORT="${MOTOR_V5_PORT:-}"
+# Variaveis ja exportadas no ambiente vencem o .env — TODAS as
+# MOTOR_V5_*/V5_* (ex.: MOTOR_V5_AUTOSTART_SLOTS= vazio nao abre slot
+# nenhum; MOTOR_V5_AUTOSTART_URL=about:blank nao navega). Bug corrigido:
+# so slots/porta eram preservados e o :-1 desfazia o vazio, entao o
+# autostart rodava mesmo desligado pelo ambiente.
+declare -A _ENV_EXPORTADAS=()
+while IFS='=' read -r _nome _valor; do
+  case "$_nome" in MOTOR_V5_*|V5_*) _ENV_EXPORTADAS["$_nome"]="$_valor" ;; esac
+done < <(env)
 if [ -f ".env" ]; then
   set -a
   # shellcheck disable=SC1091
   source ".env"
   set +a
 fi
-[ -n "$_ENV_AUTOSTART_SET" ] && MOTOR_V5_AUTOSTART_SLOTS="$_ENV_AUTOSTART"
-[ -n "$_ENV_PORT_SET" ] && MOTOR_V5_PORT="$_ENV_PORT"
-export MOTOR_V5_AUTOSTART_SLOTS="${MOTOR_V5_AUTOSTART_SLOTS:-1}"
+for _nome in "${!_ENV_EXPORTADAS[@]}"; do
+  export "$_nome=${_ENV_EXPORTADAS[$_nome]}"
+done
+# Padrao 1 so se ninguem definiu (vazio explicito = desligado).
+export MOTOR_V5_AUTOSTART_SLOTS="${MOTOR_V5_AUTOSTART_SLOTS-1}"
 
 PORT="${MOTOR_V5_PORT:-5055}"
 START_TIMEOUT="${MOTOR_V5_START_TIMEOUT:-180}"
@@ -89,17 +94,39 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled motor-v5 >/dev/n
 fi
 
 # -- caminho manual (sem systemd) -----------------------------------------
+# Ja online? Nao reinicia em silencio (outro cliente pode estar usando a
+# janela; reiniciar derrubava o slot dele). MOTOR_V5_RESTART=1 forca.
+if [ "${MOTOR_V5_RESTART:-}" != "1" ] && curl --noproxy '*' -fsS --max-time 2 \
+    "http://127.0.0.1:${PORT}/api/status" >/dev/null 2>&1; then
+  echo "Motor V5 ja ONLINE em http://127.0.0.1:${PORT} (nao reiniciei; MOTOR_V5_RESTART=1 forca)."
+  curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:${PORT}/api/status" || true
+  echo ""
+  exit 0
+fi
 if [ -f "motor_v5.pid" ]; then
   OLD_PID="$(cat motor_v5.pid 2>/dev/null || true)"
   if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-    # Mata tambem os Chromium filhos do servidor (evita profile travado).
-    pkill -P "$OLD_PID" 2>/dev/null || true
-    kill "$OLD_PID" || true
-    sleep 1
+    # TERM no grupo inteiro (pid pode ser o wrapper xvfb-run; o servidor
+    # e filho e precisa do sinal p/ fechar slots/cadeia no shutdown).
+    kill -TERM -- "-$OLD_PID" 2>/dev/null || kill "$OLD_PID" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      kill -0 "$OLD_PID" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 -- "-$OLD_PID" 2>/dev/null || true
   fi
 fi
 
-nohup "$DIR/.venv/bin/python" -u "$DIR/motor_server.py" > "$DIR/motor_v5.log" 2>&1 &
+# Chrome headed (MOTOR_V5_HEADLESS=false) sem DISPLAY morre na largada:
+# sobe sob xvfb-run igual ao run.sh do systemd (o servidor tambem tem
+# fallback proprio de Xvfb se rodar direto).
+if [ "${MOTOR_V5_HEADLESS:-true}" = "false" ] && [ -z "${DISPLAY:-}" ] \
+   && command -v xvfb-run >/dev/null 2>&1; then
+  setsid nohup xvfb-run -a -s "-screen 0 1920x1200x24" \
+    "$DIR/.venv/bin/python" -u "$DIR/motor_server.py" > "$DIR/motor_v5.log" 2>&1 &
+else
+  setsid nohup "$DIR/.venv/bin/python" -u "$DIR/motor_server.py" > "$DIR/motor_v5.log" 2>&1 &
+fi
 NOVO_PID=$!
 echo "$NOVO_PID" > "$DIR/motor_v5.pid"
 

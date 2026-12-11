@@ -39,6 +39,15 @@ else
   fi
 fi
 
+# Chrome headed (MOTOR_V5_HEADLESS=false) precisa de display virtual:
+# sem Xvfb o slot nao abre (start.sh/run.sh usam xvfb-run; o servidor
+# sobe Xvfb proprio como fallback). Avisa cedo em vez de falhar no open.
+if ! command -v Xvfb >/dev/null 2>&1; then
+  echo "AVISO: Xvfb nao encontrado. Com MOTOR_V5_HEADLESS=false o slot nao abre"
+  echo "sem display virtual. Instale: sudo apt-get install -y xvfb"
+  echo "(ou use MOTOR_V5_HEADLESS=true no .env)."
+fi
+
 echo "=== [4/6] Preparando .env e slots.json (templates, sem credencial) ==="
 if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env

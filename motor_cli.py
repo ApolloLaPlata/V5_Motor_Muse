@@ -138,13 +138,18 @@ def set_proxy(slot: int, proxy_url: str, name: Optional[str] = None,
             "locale": cfg["locale"], "troca_forcada": troca}
 
 
-def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
+def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None,
+         timeout: float = 60) -> Any:
     url = f"{BASE_URL}{path}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Content-Type": "application/json", "User-Agent": "MotorV5-CLI/1.0"}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    # Sem proxy de saida da VM: o HTTP_PROXY do ambiente desvia ate o
+    # 127.0.0.1:5055 quando o NO_PROXY nao cobre (mesma armadilha da
+    # janela). Timeout por comando: abrir slot/navegar passa de 45s.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
@@ -179,7 +184,7 @@ def main() -> None:
 
     p_op = sub.add_parser("open")
     p_op.add_argument("--slot", type=int, default=1)
-    p_op.add_argument("--url", default="https://api.ipify.org")
+    p_op.add_argument("--url", default="about:blank")
     p_op.add_argument("--proxy", default="")
 
     p_nav = sub.add_parser("navigate")
@@ -242,7 +247,7 @@ def main() -> None:
     elif args.cmd == "telemetry":
         print(json.dumps(_req("GET", f"/api/telemetry?accountId={args.slot}"), indent=2, ensure_ascii=False))
     elif args.cmd in ("back", "forward", "reload"):
-        print(json.dumps(_req("POST", f"/api/agent/{args.cmd}", {"accountId": args.slot}), indent=2, ensure_ascii=False))
+        print(json.dumps(_req("POST", f"/api/agent/{args.cmd}", {"accountId": args.slot}, timeout=120), indent=2, ensure_ascii=False))
     elif args.cmd == "set-proxy":
         confirmacao = ""
         if args.forcar_troca:
@@ -278,9 +283,9 @@ def main() -> None:
         q = f"?accountId={args.slot}" + (f"&proxy_url={urllib.parse.quote(args.proxy)}" if args.proxy else "")
         print(json.dumps(_req("POST", f"/api/agent/verify_proxy{q}"), indent=2, ensure_ascii=False))
     elif args.cmd == "open":
-        print(json.dumps(_req("POST", "/api/command/start", {"accountId": args.slot, "url": args.url, "proxy_url": args.proxy}), indent=2, ensure_ascii=False))
+        print(json.dumps(_req("POST", "/api/command/start", {"accountId": args.slot, "url": args.url, "proxy_url": args.proxy}, timeout=240), indent=2, ensure_ascii=False))
     elif args.cmd == "navigate":
-        print(json.dumps(_req("POST", "/api/agent/navigate", {"accountId": args.slot, "url": args.url}), indent=2, ensure_ascii=False))
+        print(json.dumps(_req("POST", "/api/agent/navigate", {"accountId": args.slot, "url": args.url}, timeout=120), indent=2, ensure_ascii=False))
     elif args.cmd == "click":
         print(json.dumps(_req("POST", "/api/agent/click", {"accountId": args.slot, "selector": args.selector, "x": args.x, "y": args.y}), indent=2, ensure_ascii=False))
     elif args.cmd == "type":

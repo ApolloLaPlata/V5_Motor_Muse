@@ -250,3 +250,35 @@ fail-closed, timezone casando com a cidade do proxy. Implementado em
 
 Leia [MUSE_INSTRUCTIONS.md](MUSE_INSTRUCTIONS.md) para o passo a passo
 de uso por um agente Muse.
+
+## Auditoria 2026-12-11 (bugs corrigidos, provados ao vivo)
+
+- **Chrome headed sem DISPLAY** (start manual): sobe sob `xvfb-run` no
+  `start.sh` e o servidor tem fallback de Xvfb próprio. Antes: slot não
+  abria e só falhava ~60s depois com erro opaco do selenium.
+- **Env exportado vence o `.env`** (todas `MOTOR_V5_*`/`V5_*`);
+  `MOTOR_V5_AUTOSTART_SLOTS=` vazio desliga o autostart de verdade.
+  `start.sh` com motor já online não reinicia (`MOTOR_V5_RESTART=1` força).
+  Desligar: `bash stop.sh` (fecha slots, para o servidor, libera a porta).
+- **Viewport 0×0** na telemetria após navegar: corrigido (innerWidth real
+  vence o `viewport_size` zerado do CDP). Resize celular em página sem
+  meta viewport não cai mais no layout 980px; divergência de tamanho vai
+  explícita (`viewport_ok`/`aviso`).
+- **Lease de viewport**: `resize` com `client_id` segura o tamanho por
+  15s; outro `client_id` pedindo tamanho diferente recebe `409
+  VIEWPORT_EM_USO`. Sem `client_id`, comportamento legado. Operações de
+  página são serializadas por slot (dois clientes não intercalam).
+- **Slot zumbi** (Chrome morto): telemetria marca `running:false,
+  dead:true, stale:true`, `/api/status` separa `dead_slots`, e
+  `start`/`navigate` reabrem sozinhos. Desligar o servidor fecha
+  slots e cadeia local (sem órfãos).
+- **Freio**: voltar/avançar/recarregar também são recusados com freio
+  ativo (`409 FREIO_ATIVO`); só `about:blank` estaciona.
+- **Pré-voo frio**: `verify_proxy` sobe a cadeia local igual ao `open`.
+  Sem IP esperado real, a resposta diz `assertivo:false` (não finge
+  conferência). Slot ≠ 1 não herda mais o proxy do slot 1.
+- **Erros sempre JSON curto** (sem stacktrace nem credencial): freio e
+  slot morto = 409, erro de página = 502. Telemetria traz
+  `sample_age_sec`/`stale`; FPS de captura velho volta `null`.
+- Testes: `.venv/bin/python -m unittest test_auditoria_motor
+  test_regras_proxy test_motor_cli_set_proxy` (39 testes).

@@ -12,6 +12,7 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import select
 import socket
 import threading
@@ -149,7 +150,15 @@ def resolve_slot_proxy(slot_id: int, override_proxy_url: str = "", proxy_mode: O
     mode = (proxy_mode or cfg.get("proxy_mode") or "proxy").strip().lower()
     require_proxy = (os.environ.get("V5_REQUIRE_PROXY", "true").strip().lower() != "false")
 
-    configurado = (cfg.get("proxy_url") or os.environ.get("V5_PROXY_URL") or "").strip()
+    # V5_PROXY_URL e o proxy do SLOT 1. Antes, qualquer slot sem proxy_url
+    # herdava o proxy do slot 1 em silencio (duas contas, mesmo IP =
+    # quebra do 1 conta = 1 proxy). Demais slots: V5_PROXY_URL_<N>.
+    env_proxy = (
+        os.environ.get("V5_PROXY_URL")
+        if int(slot_id) == 1
+        else os.environ.get(f"V5_PROXY_URL_{int(slot_id)}")
+    )
+    configurado = (cfg.get("proxy_url") or env_proxy or "").strip()
     override = (override_proxy_url or "").strip()
     if override and configurado and os.environ.get(
         "MOTOR_V5_PERMITIR_TROCA_PROXY", ""
@@ -174,7 +183,10 @@ def resolve_slot_proxy(slot_id: int, override_proxy_url: str = "", proxy_mode: O
     elif _ip_real(str(mapa.get("ip_saida") or "")):
         expected_ip = str(mapa["ip_saida"]).strip()
     else:
-        expected_ip = expected_cfg
+        # Placeholder loopback/vazio nao e IP esperado: pre-voo sai
+        # NAO-assertivo e diz isso (antes reportava 127.0.0.1 como se
+        # fosse o esperado, fingindo conferencia).
+        expected_ip = ""
 
     if proxy_em_quarentena(f"{parsed['host']}:{parsed['port']}") or (
         _ip_real(expected_ip) and proxy_em_quarentena(expected_ip)
@@ -203,15 +215,25 @@ def verify_proxy_exit(proxy_url: str, expected_ip: str = "", timeout: float = 12
             r.raise_for_status()
             exit_ip = (r.json().get("ip") or "").strip()
     except Exception as exc:
-        raise RuntimeError(f"FAIL_CLOSED_PROXY_UNREACHABLE: {exc}") from exc
+        # httpx pode ecoar a URL do proxy com credencial: mascara sempre.
+        limpo = re.sub(r"(://)[^/@\s]+@", r"\1***@", str(exc))[:300]
+        raise RuntimeError(f"FAIL_CLOSED_PROXY_UNREACHABLE: {limpo}") from exc
 
     if not exit_ip:
         raise RuntimeError("FAIL_CLOSED_EMPTY_EXIT_IP")
     assert_exit_ip(exit_ip, expected_ip)
+    assertivo = _ip_real(expected_ip)
     return {
         "ok": True,
         "exit_ip": exit_ip,
         "expected_ip": expected_ip,
+        # Sem IP esperado real nao houve conferencia de identidade:
+        # o chamador ve isso em vez de um ok fingido.
+        "assertivo": assertivo,
+        "aviso": None if assertivo else (
+            "sem IP esperado real (slots.json expected_ip ou MAPA-CONTAS): "
+            "IP de saida medido, mas nao conferido contra o esperado"
+        ),
         "latency_ms": round((time.time() - t0) * 1000, 1),
     }
 

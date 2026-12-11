@@ -13,6 +13,13 @@ LOG="$DIR/update.log"
 
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
 
+# Sem o proxy de saída da VM, o git fetch morre com erro TLS
+# (gnutls_handshake) quando o update roda fora de uma shell interativa
+# (systemd/cron). Carrega o ambiente do sistema se o proxy não veio.
+if [ -z "${https_proxy:-}" ] && [ -f /etc/environment ]; then
+  set -a; . /etc/environment; set +a
+fi
+
 if ! command -v git >/dev/null 2>&1; then log "git ausente — pulando atualização."; exit 0; fi
 if [ ! -d ".git" ]; then log "não é repo git — pulando atualização."; exit 0; fi
 if ! git remote get-url origin >/dev/null 2>&1; then log "sem remote origin — pulando atualização."; exit 0; fi
