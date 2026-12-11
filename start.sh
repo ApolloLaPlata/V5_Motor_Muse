@@ -7,6 +7,10 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
+# Atualização automática: antes de subir, baixa a versão nova do GitHub
+# se houver (não depende de aviso no mural; best-effort, não bloqueia).
+bash "$DIR/update.sh" || true
+
 if [ -f ".env" ]; then
   set -a
   # shellcheck disable=SC1091

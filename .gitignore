@@ -8,3 +8,6 @@ screenshots/
 cookies/
 *.log
 *.pid
+
+backups/
+update.log

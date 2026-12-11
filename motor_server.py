@@ -19,7 +19,55 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
+from playwright_stealth import Stealth
 from pydantic import BaseModel
+
+# undetected-chromedriver: lança o Chrome real com patches anti-detecção
+# (o Google bloqueia o Chromium/Playwright com "navegador não seguro").
+# O Motor V5 conecta o Playwright a esse Chrome via CDP e mantém a API
+# existente (navigate/click/type/eval/screenshot) sem mudança.
+_UC_CDP_PORT_BASE = int(os.environ.get("MOTOR_V5_UC_CDP_PORT_BASE", "9220"))
+
+
+def _launch_uc_chrome(slot_id: int, chrome_dir: Path, fp: Dict[str, Any], fwd_url: str, headless: bool):
+    """Lança o Chrome real via undetected-chromedriver (síncrono; rodar em thread).
+    Retorna (driver, cdp_port). O driver precisa ser guardado para fechar depois."""
+    import undetected_chromedriver as uc
+
+    cdp_port = _UC_CDP_PORT_BASE + slot_id
+    opts = uc.ChromeOptions()
+    opts.add_argument("--no-sandbox")
+    opts.add_argument("--disable-dev-shm-usage")
+    opts.add_argument("--disable-gpu")
+    opts.add_argument("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    opts.add_argument("--enforce-webrtc-ip-permission-check")
+    opts.add_argument(f"--lang={fp['locale']}")
+    opts.add_argument(f"--window-size={fp['viewport']['width']},{fp['viewport']['height']}")
+    # Fingerprint do slot: o Chrome via CDP não aceita user_agent no
+    # launch, então passa via argumento (evita "HeadlessChrome"/Linux
+    # no UA e mantém Windows/Chrome 131 da fingerprint).
+    opts.add_argument(f"--user-agent={fp['user_agent']}")
+    if fwd_url:
+        opts.add_argument(f"--proxy-server={fwd_url}")
+        opts.add_argument("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1")
+    chrome_bin = os.environ.get("MOTOR_V5_CHROME_BIN", "/usr/bin/google-chrome")
+    # driver_executable_path aponta para o chromedriver já baixado e
+    # patchado: sem ele, o undetected-chromedriver baixa o driver via
+    # urllib a cada start e o download falha nesta rede (incompleto).
+    uc_driver_path = os.environ.get(
+        "MOTOR_V5_UC_DRIVER",
+        os.path.expanduser("~/.local/share/undetected_chromedriver/undetected_chromedriver"),
+    )
+    driver = uc.Chrome(
+        options=opts,
+        user_data_dir=str(chrome_dir),
+        browser_executable_path=chrome_bin if os.path.exists(chrome_bin) else None,
+        driver_executable_path=uc_driver_path if os.path.exists(uc_driver_path) else None,
+        port=cdp_port,
+        headless=headless,
+        use_subprocess=True,
+    )
+    return driver, cdp_port
 
 from fingerprint import build_stealth_init_script, get_slot_profile_dir, load_or_create_fingerprint
 from proxy_guard import ensure_local_forwarder, load_slots, parse_proxy_url, resolve_slot_proxy, save_slot_config, verify_proxy_exit
@@ -42,6 +90,12 @@ class NavigateReq(BaseModel):
 
 class EvalReq(BaseModel):
     accountId: int = 1
+    script: str
+
+
+class EvalFrameReq(BaseModel):
+    accountId: int = 1
+    frame_url_contains: str
     script: str
 
 
@@ -72,6 +126,12 @@ class ScrollReq(BaseModel):
     accountId: int = 1
     delta_x: float = 0
     delta_y: float = 0
+    # Posicao (pixels do viewport) onde a rolagem acontece: a roda do mouse
+    # e aplicada nesse ponto, para rolar a pagina — ou a area rolavel sob o
+    # dedo — onde o usuario esta arrastando. Sem posicao, mantem o
+    # comportamento antigo (roda onde o mouse estiver).
+    x: Optional[float] = None
+    y: Optional[float] = None
 
 
 class ResizeReq(BaseModel):
@@ -268,22 +328,27 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
 
         pw = await _ensure_pw()
         headless = os.environ.get("MOTOR_V5_HEADLESS", "true").strip().lower() != "false"
-        launch_kwargs: Dict[str, Any] = {
-            "user_data_dir": str(chrome_dir),
-            "headless": headless,
-            "args": args,
-            "user_agent": fp["user_agent"],
-            "locale": fp["locale"],
-            "timezone_id": fp["timezone"],
-            "viewport": fp["viewport"],
-            "geolocation": fp["geolocation"],
-            "permissions": ["geolocation"],
-            "ignore_https_errors": False,
-        }
-        if fwd_url:
-            launch_kwargs["proxy"] = {"server": fwd_url}
-
-        ctx = await pw.chromium.launch_persistent_context(**launch_kwargs)
+        # Lança o Chrome real via undetected-chromedriver (patches
+        # anti-detecção) e conecta o Playwright via CDP. O Chrome do
+        # Playwright/Chromium é detectado pelo Google ("navegador não
+        # seguro") mesmo com stealth e com tela; o undetected-chromedriver
+        # passa (testado: chega ao "Verify it's you"/CAPTCHA em vez de
+        # rejeitar). O perfil do slot (cookies) é o mesmo chrome_dir.
+        uc_driver, cdp_port = await asyncio.to_thread(
+            _launch_uc_chrome, slot_id, chrome_dir, fp, fwd_url, headless
+        )
+        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+        ctx = browser.contexts[0] if browser.contexts else await browser.new_context(
+            user_agent=fp["user_agent"],
+            locale=fp["locale"],
+            timezone_id=fp["timezone"],
+            viewport=fp["viewport"],
+            geolocation=fp["geolocation"],
+            permissions=["geolocation"],
+        )
+        # O undetected-chromedriver já esconde a automação; aplica só o
+        # script próprio da fingerprint (plataforma, idiomas, hardware,
+        # WebGL, ruído de canvas) para manter a fingerprint do slot.
         await ctx.add_init_script(build_stealth_init_script(fp))
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         if url and url != "about:blank":
@@ -292,6 +357,8 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         _SLOTS[slot_id] = {
             "accountId": slot_id,
             "context": ctx,
+            "browser": browser,
+            "uc_driver": uc_driver,
             "exit_ip": exit_ip,
             "proxy_host": f"{proxy_info['host']}:{proxy_info['port']}" if proxy_info.get("host") else "DIRECT",
             "fingerprint": fp,
@@ -314,6 +381,18 @@ async def _stop_slot(slot_id: int) -> Dict[str, Any]:
             return {"status": "OK", "accountId": slot_id, "was_running": False}
         try:
             await item["context"].close()
+        except Exception:
+            pass
+        try:
+            browser = item.get("browser")
+            if browser:
+                await browser.close()
+        except Exception:
+            pass
+        try:
+            uc_driver = item.get("uc_driver")
+            if uc_driver:
+                await asyncio.to_thread(uc_driver.quit)
         except Exception:
             pass
         return {"status": "OK", "accountId": slot_id, "stopped": True}
@@ -436,6 +515,22 @@ async def api_eval(req: EvalReq):
     return {"status": "OK", "result": res}
 
 
+@app.post("/api/agent/eval_frame")
+async def api_eval_frame(req: EvalFrameReq):
+    if req.accountId not in _SLOTS:
+        raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
+    page = _pick_page(_SLOTS[req.accountId]["context"])
+    frame = None
+    for f in page.frames:
+        if req.frame_url_contains in (f.url or ""):
+            frame = f
+            break
+    if frame is None:
+        raise HTTPException(status_code=404, detail=f"Frame nao encontrado: {req.frame_url_contains}")
+    res = await frame.evaluate(req.script)
+    return {"status": "OK", "result": res}
+
+
 @app.post("/api/agent/click")
 async def api_click(req: ClickReq):
     if req.accountId not in _SLOTS:
@@ -520,12 +615,89 @@ async def api_key(req: KeyReq):
     return {"status": "OK", "key": req.key}
 
 
+# Assinatura das posicoes de rolagem (janela + areas rolaveis sob o ponto),
+# usada para saber se a roda do mouse realmente rolou alguma coisa.
+_SCROLL_SIG_SCRIPT = """(() => {
+  const parts = [];
+  const se = document.scrollingElement;
+  if (se) parts.push(se.scrollTop, se.scrollLeft);
+  let el = document.elementFromPoint(__X__, __Y__);
+  let n = 0;
+  while (el && n < 12) {
+    if (el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth) {
+      parts.push(el.scrollTop, el.scrollLeft);
+    }
+    el = el.parentElement;
+    n++;
+  }
+  return parts.join(',');
+})()"""
+
+# Plano B da rolagem: rola direto a area rolavel sob o ponto (ou a janela),
+# como a rolagem por toque faz — usado quando a pagina captura a roda do
+# mouse (canvas, grafico, mapa com zoom) e nada se move.
+_SCROLL_FALLBACK_SCRIPT = """(() => {
+  const dx = __DX__;
+  const dy = __DY__;
+  let el = document.elementFromPoint(__X__, __Y__);
+  while (el) {
+    const st = getComputedStyle(el);
+    const canY = dy !== 0 && el.scrollHeight > el.clientHeight &&
+      (st.overflowY === 'auto' || st.overflowY === 'scroll');
+    const canX = dx !== 0 && el.scrollWidth > el.clientWidth &&
+      (st.overflowX === 'auto' || st.overflowX === 'scroll');
+    if (canY || canX) {
+      el.scrollBy({ left: dx, top: dy, behavior: 'auto' });
+      return 'element';
+    }
+    el = el.parentElement;
+  }
+  window.scrollBy(dx, dy);
+  return 'window';
+})()"""
+
+
 @app.post("/api/agent/scroll")
 async def api_scroll(req: ScrollReq):
     if req.accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{req.accountId} nao esta aberto")
     page = _pick_page(_SLOTS[req.accountId]["context"])
+    if req.x is None or req.y is None:
+        await page.mouse.wheel(req.delta_x, req.delta_y)
+        return {"status": "OK", "delta_x": req.delta_x, "delta_y": req.delta_y}
+
+    # Com posicao, a roda e aplicada onde o dedo/mouse esta: primeiro move o
+    # mouse ate o ponto, depois roda — assim a rolagem cai na pagina ou na
+    # area rolavel sob o ponto, igual a um navegador de celular.
+    x = float(req.x)
+    y = float(req.y)
+    sig_script = _SCROLL_SIG_SCRIPT.replace("__X__", repr(x)).replace("__Y__", repr(y))
+    before = None
+    try:
+        before = await page.evaluate(sig_script)
+    except Exception:
+        before = None
+    await page.mouse.move(x, y)
     await page.mouse.wheel(req.delta_x, req.delta_y)
+    moved = True
+    if before is not None and (req.delta_x or req.delta_y):
+        await asyncio.sleep(0.06)
+        try:
+            moved = (await page.evaluate(sig_script)) != before
+        except Exception:
+            moved = True
+    if not moved:
+        fb = (
+            _SCROLL_FALLBACK_SCRIPT
+            .replace("__X__", repr(x))
+            .replace("__Y__", repr(y))
+            .replace("__DX__", repr(float(req.delta_x)))
+            .replace("__DY__", repr(float(req.delta_y)))
+        )
+        try:
+            await page.evaluate(fb)
+        except Exception:
+            pass
     return {"status": "OK", "delta_x": req.delta_x, "delta_y": req.delta_y}
 
 
@@ -545,7 +717,13 @@ async def api_screenshot_b64(accountId: int = Query(1)):
     if accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{accountId} nao esta aberto")
     page = _pick_page(_SLOTS[accountId]["context"])
-    raw = await page.screenshot()
+    # JPEG q72 em vez de PNG: a tela ao vivo e capturada a cada ~1,5 s e
+    # trafega em base64 ate a janela do usuario. PNG de viewport cheio
+    # custava ~166 ms de encode e 5-10x mais bytes; JPEG corta o encode
+    # e a transferencia drasticamente, com nitidez de texto preservada
+    # em q72 — a digitaçao e a rolagem param de disputar CPU/rede com
+    # a captura. O campo "mime" diz ao cliente o formato real.
+    raw = await page.screenshot(type="jpeg", quality=72)
     vp = page.viewport_size or {"width": 0, "height": 0}
     return {
         "status": "OK",
@@ -553,6 +731,7 @@ async def api_screenshot_b64(accountId: int = Query(1)):
         "title": await page.title(),
         "width": vp["width"],
         "height": vp["height"],
+        "mime": "image/jpeg",
         "base64": base64.b64encode(raw).decode("ascii"),
     }
 

@@ -9,7 +9,7 @@ User=__MOTOR_USER__
 WorkingDirectory=__MOTOR_DIR__
 Environment=HOME=__MOTOR_HOME__
 EnvironmentFile=__MOTOR_DIR__/.env
-ExecStart=__MOTOR_DIR__/.venv/bin/python -u __MOTOR_DIR__/motor_server.py
+ExecStart=/bin/bash __MOTOR_DIR__/run.sh
 Restart=always
 RestartSec=5
 KillMode=control-group
