@@ -1260,22 +1260,55 @@ def _pids_do_slot(slot_id: int) -> List[int]:
     return pids
 
 
+def _pids_principais_do_slot(slot_id: int) -> List[int]:
+    """PID(s) do processo principal do Chrome do slot (sem --type=).
+
+    E o principal que coordena o fechamento e grava cookies/storage;
+    renderers/zygote/gpu sao filhos (--type=...)."""
+    alvo = f"profiles/slot_{int(slot_id)}/chrome_data"
+    pids = []
+    for proc in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            cmd = proc.read_bytes().replace(b"\x00", b" ").decode(errors="replace")
+        except Exception:
+            continue
+        if "--user-data-dir=" in cmd and alvo in cmd and "--type=" not in cmd:
+            pids.append(int(proc.parent.name))
+    return pids
+
+
 def _matar_chrome_do_slot(slot_id: int) -> int:
-    """TERM -> espera curta -> KILL na arvore do Chrome do slot.
+    """TERM no principal -> espera flush -> TERM no resto -> KILL.
 
     Stop em pagina travada devolvia OK mas deixava zygote/gpu/renderer
-    orfaos segurando perfil e RAM (provado)."""
+    orfaos segurando perfil e RAM (provado). E TERM simultaneo em TODOS
+    os processos (principal + filhos) impedia o Chrome de gravar a
+    sessao recem-logada: login da conta 2 completou e o cookie de
+    sessao nao persistiu no fechar/abrir (2026-12-11). Quem fecha
+    graciosamente e o processo principal; filhos morrem com ele."""
     import signal as _signal
     pids = _pids_do_slot(slot_id)
-    for pid in pids:
+    if not pids:
+        return 0
+    principais = _pids_principais_do_slot(slot_id) or pids
+    for pid in principais:
         try:
             os.kill(pid, _signal.SIGTERM)
         except Exception:
             pass
     # Espera generosa pelo fechamento gracioso: Chrome precisa gravar
-    # cookies/storage antes de morrer; SIGKILL cedo demais pode perder
-    # sessão recém-logada (journal de Cookies não zerado).
+    # cookies/storage antes de morrer; matar cedo demais perde sessao
+    # recem-logada (journal de Cookies nao zerado).
     for _ in range(80):
+        if not _pids_do_slot(slot_id):
+            return len(pids)
+        time.sleep(0.1)
+    for pid in _pids_do_slot(slot_id):
+        try:
+            os.kill(pid, _signal.SIGTERM)
+        except Exception:
+            pass
+    for _ in range(20):
         if not _pids_do_slot(slot_id):
             return len(pids)
         time.sleep(0.1)

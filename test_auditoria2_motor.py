@@ -158,3 +158,26 @@ class PidsDoSlotTest(unittest.TestCase):
     def test_shell_que_menciona_perfil_nao_e_alvo(self):
         # O proprio processo de teste nao e Chrome do slot 1.
         self.assertNotIn(os.getpid(), ms._pids_do_slot(1))
+
+    def test_principal_exclui_filhos_type(self):
+        import inspect
+        src = inspect.getsource(ms._pids_principais_do_slot)
+        self.assertIn('"--type=" not in cmd', src)
+
+    def test_fechamento_term_so_no_principal_primeiro(self):
+        # Sessao recem-logada se perdeu com TERM em todos os processos:
+        # o principal fecha e grava cookies; filhos nao recebem sinal
+        # se a arvore morrer no fechamento gracioso.
+        import signal as _signal
+        sinais = []
+        estados = iter([[10, 11, 12], []])
+        with mock.patch.object(ms, "_pids_do_slot",
+                               side_effect=lambda s: next(estados)), \
+             mock.patch.object(ms, "_pids_principais_do_slot",
+                               return_value=[10]), \
+             mock.patch.object(ms.os, "kill",
+                               side_effect=lambda pid, sig: sinais.append((pid, sig))), \
+             mock.patch.object(ms.time, "sleep", return_value=None):
+            mortos = ms._matar_chrome_do_slot(2)
+        self.assertEqual(mortos, 3)
+        self.assertEqual(sinais, [(10, _signal.SIGTERM)])
