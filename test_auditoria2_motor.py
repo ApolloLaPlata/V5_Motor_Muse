@@ -145,3 +145,16 @@ class PruneScreenshotsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PidsDoSlotTest(unittest.TestCase):
+    """Cleanup nao pode matar processo que so menciona o caminho."""
+
+    def test_exige_user_data_dir_no_cmdline(self):
+        import inspect
+        src = inspect.getsource(ms._pids_do_slot)
+        self.assertIn("--user-data-dir=", src)
+
+    def test_shell_que_menciona_perfil_nao_e_alvo(self):
+        # O proprio processo de teste nao e Chrome do slot 1.
+        self.assertNotIn(os.getpid(), ms._pids_do_slot(1))

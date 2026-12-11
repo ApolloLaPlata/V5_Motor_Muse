@@ -1242,7 +1242,12 @@ async def _apply_viewport(slot_id: int, page: Page, width: int, height: int,
 
 
 def _pids_do_slot(slot_id: int) -> List[int]:
-    """PIDs cujo cmdline aponta p/ o chrome_data DESTE slot (exato)."""
+    """PIDs do Chrome DESTE slot: cmdline com --user-data-dir do perfil.
+
+    Bug real (2026-12-11): casar só o caminho do perfil matava qualquer
+    processo que mencionasse o caminho na linha de comando (um shell de
+    diagnóstico morreu com SIGTERM no cleanup do slot 1). Só processo
+    Chrome lançado com este user-data-dir entra na lista."""
     alvo = f"profiles/slot_{int(slot_id)}/chrome_data"
     pids = []
     for proc in Path("/proc").glob("[0-9]*/cmdline"):
@@ -1250,7 +1255,7 @@ def _pids_do_slot(slot_id: int) -> List[int]:
             cmd = proc.read_bytes().replace(b"\x00", b" ").decode(errors="replace")
         except Exception:
             continue
-        if alvo in cmd:
+        if "--user-data-dir=" in cmd and alvo in cmd:
             pids.append(int(proc.parent.name))
     return pids
 
@@ -1267,7 +1272,10 @@ def _matar_chrome_do_slot(slot_id: int) -> int:
             os.kill(pid, _signal.SIGTERM)
         except Exception:
             pass
-    for _ in range(20):
+    # Espera generosa pelo fechamento gracioso: Chrome precisa gravar
+    # cookies/storage antes de morrer; SIGKILL cedo demais pode perder
+    # sessão recém-logada (journal de Cookies não zerado).
+    for _ in range(80):
         if not _pids_do_slot(slot_id):
             return len(pids)
         time.sleep(0.1)
@@ -1288,22 +1296,27 @@ async def _cleanup_slot(item: Dict[str, Any]) -> None:
             await asyncio.wait_for(cdp.detach(), timeout=5)
     except Exception:
         pass
-    try:
-        await asyncio.wait_for(item["context"].close(), timeout=10)
-    except Exception:
-        pass
-    try:
-        browser = item.get("browser")
-        if browser:
-            await asyncio.wait_for(browser.close(), timeout=10)
-    except Exception:
-        pass
+    # Falha de fechamento gracioso nao pode ser silenciosa: se contexto/
+    # browser/driver nao fecham, o Chrome restante morre por sinal e a
+    # sessao pode nao gravar. Loga cada etapa que falhar.
+    for etapa, coro in (
+        ("contexto", item["context"].close()),
+        ("browser", item["browser"].close() if item.get("browser") else None),
+    ):
+        if coro is None:
+            continue
+        try:
+            await asyncio.wait_for(coro, timeout=10)
+        except Exception as exc:
+            print(f"[motor-v5] cleanup slot #{item.get('accountId')}: "
+                  f"fechar {etapa} falhou: {type(exc).__name__}", flush=True)
     try:
         uc_driver = item.get("uc_driver")
         if uc_driver:
             await asyncio.wait_for(asyncio.to_thread(uc_driver.quit), timeout=15)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[motor-v5] cleanup slot #{item.get('accountId')}: "
+              f"driver.quit falhou: {type(exc).__name__}", flush=True)
     slot_id = item.get("accountId")
     if slot_id is not None:
         try:
