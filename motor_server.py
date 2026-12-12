@@ -1789,9 +1789,25 @@ async def dashboard():
     return f"<html><body style='background:#020617;color:#e2e8f0;font-family:sans-serif;padding:24px'><h2>Motor V5 Linux (Muse VM :5055)</h2>{body}</body></html>"
 
 
+def _resolve_status_slot(accountId: Optional[int] = None,
+                         slot: Optional[int] = None) -> int:
+    """Slot da telemetria de status: pedido explicito vence (`slot` ou
+    `accountId`); sem pedido, um slot ATIVO (o menor), nunca o slot 1
+    morto com outro vivo — era isso que deixava o painel preto com o
+    slot 3 aberto (2026-12-12). Sem nenhum ativo, slot 1 (honesto:
+    running=false)."""
+    if slot is not None:
+        return int(slot)
+    if accountId is not None:
+        return int(accountId)
+    ativos = sorted(s for s, i in _SLOTS.items() if _slot_alive(i))
+    return ativos[0] if ativos else 1
+
+
 @app.get("/api/status")
 @app.get("/api/fleet/health")
-async def api_status(accountId: int = Query(1)):
+async def api_status(accountId: Optional[int] = Query(None),
+                     slot: Optional[int] = Query(None)):
     return {
         "status": "ONLINE",
         "engine": "Motor V5 Linux (Playwright + Anti-Detect + Fail-Closed Proxy)",
@@ -1801,20 +1817,24 @@ async def api_status(accountId: int = Query(1)):
         "active_slots": sorted(s for s, i in _SLOTS.items() if _slot_alive(i)),
         "dead_slots": sorted(s for s, i in _SLOTS.items() if not _slot_alive(i)),
         "configured_slots": sorted(int(k) for k in load_slots().keys() if str(k).isdigit()),
-        "telemetry": _telemetry_payload(accountId, include_history=False),
+        "telemetry": _telemetry_payload(_resolve_status_slot(accountId, slot),
+                                        include_history=False),
     }
 
 
 @app.get("/api/telemetry")
-async def api_telemetry(accountId: int = Query(1), since: float = Query(0)):
+async def api_telemetry(accountId: Optional[int] = Query(None),
+                        slot: Optional[int] = Query(None),
+                        since: float = Query(0)):
     """CPU/memória reais da VM (histórico de 3 min, 1 amostra/s) + slot.
 
     Com `since` (timestamp da última amostra que o cliente já tem), o
     histórico volta só com as amostras novas — a janela não baixa os
     180 pontos de novo a cada segundo.
     """
-    await _refresh_slot_state(accountId)
-    return _telemetry_payload(accountId, include_history=True, since=since)
+    sid = _resolve_status_slot(accountId, slot)
+    await _refresh_slot_state(sid)
+    return _telemetry_payload(sid, include_history=True, since=since)
 
 
 @app.on_event("startup")

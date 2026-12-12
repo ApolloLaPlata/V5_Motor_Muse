@@ -132,5 +132,47 @@ class FechadoManualTest(unittest.TestCase):
         asyncio.run(run())
 
 
+class StatusSlotTest(unittest.TestCase):
+    """Painel preto 2026-12-12: /api/status?slot=3 era ignorado (o
+    parametro chamava accountId com padrao 1) e a telemetria mostrava
+    o slot 1 morto com o slot 3 vivo."""
+
+    def _vivo(self):
+        page = mock.Mock()
+        page.is_closed.return_value = False
+        ctx = mock.Mock()
+        ctx.pages = [page]
+        return {"context": ctx, "browser": None,
+                "started_at": time.time(), "exit_ip": "203.0.113.3",
+                "proxy_host": "127.0.0.1:19003", "fingerprint": {}}
+
+    def test_slot_explicito_vence(self):
+        self.assertEqual(ms._resolve_status_slot(None, 3), 3)
+        self.assertEqual(ms._resolve_status_slot(2, 3), 3)
+
+    def test_accountid_explicito_respeitado(self):
+        self.assertEqual(ms._resolve_status_slot(2, None), 2)
+
+    def test_sem_pedido_mostra_slot_ativo(self):
+        with mock.patch.dict(ms._SLOTS, {3: self._vivo()}, clear=True):
+            self.assertEqual(ms._resolve_status_slot(), 3)
+
+    def test_sem_ativo_volta_slot1_honesto(self):
+        with mock.patch.dict(ms._SLOTS, {}, clear=True):
+            self.assertEqual(ms._resolve_status_slot(), 1)
+
+    def test_api_status_slot3_telemetria_do_slot3(self):
+        async def run():
+            with mock.patch.dict(ms._SLOTS, {3: self._vivo()}, clear=True):
+                out = await ms.api_status(accountId=None, slot=3)
+                self.assertEqual(out["active_slots"], [3])
+                self.assertEqual(
+                    out["telemetry"]["slot"]["accountId"], 3)
+                out2 = await ms.api_status(accountId=None, slot=None)
+                self.assertEqual(
+                    out2["telemetry"]["slot"]["accountId"], 3)
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
