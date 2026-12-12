@@ -21,8 +21,6 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
-import httpx
-
 from regras_proxy import proxy_em_quarentena, validar_sem_rotacao
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -69,11 +67,33 @@ def save_slot_config(slot_id: int, config: Dict[str, Any]) -> Dict[str, Any]:
 
     Grava a partir do arquivo puro: o fallback V5_PROXY_URL (slot 1 via
     .env) nao e materializado em slots.json ao salvar outro slot.
+
+    Arquivo existente mas ilegivel (JSON quebrado apos troca de VM/kill
+    no meio da escrita): RECUSA salvar. _load_slots_file tolera e devolve
+    {} para leitura fail-closed; se o save partisse dai, apagaria a
+    configuracao de TODOS os outros slots em silencio. Escrita atomica
+    (tmp + replace) para nao deixar slots.json rasgado.
     """
+    if SLOTS_FILE.exists():
+        try:
+            bruto = json.loads(SLOTS_FILE.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RuntimeError(
+                "SLOTS_JSON_CORROMPIDO: slots.json existe mas nao e JSON "
+                "valido; nao vou sobrescrever (apagaria os outros slots). "
+                "Confira/restaure o arquivo e tente de novo."
+            ) from exc
+        if not isinstance(bruto, dict):
+            raise RuntimeError(
+                "SLOTS_JSON_CORROMPIDO: slots.json nao e um objeto JSON; "
+                "nao vou sobrescrever (apagaria os outros slots)."
+            )
     slots = _load_slots_file()
     slots[str(int(slot_id))] = config
     SLOTS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    SLOTS_FILE.write_text(json.dumps(slots, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp = SLOTS_FILE.with_suffix(SLOTS_FILE.suffix + ".tmp-motor-v5")
+    tmp.write_text(json.dumps(slots, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(SLOTS_FILE)
     return config
 
 
@@ -208,6 +228,17 @@ def resolve_slot_proxy(slot_id: int, override_proxy_url: str = "", proxy_mode: O
 
 def verify_proxy_exit(proxy_url: str, expected_ip: str = "", timeout: float = 12.0) -> Dict[str, Any]:
     """Mede o IP de saída pelo proxy e ASSERTE igualdade com o esperado."""
+    # httpx so aqui: importar no topo quebrava o motor_cli inteiro no
+    # python do sistema (sem .venv) com traceback, ate p/ status/set-proxy
+    # que nao usam httpx. Sem httpx = fail-closed com mensagem clara.
+    try:
+        import httpx
+    except ImportError as exc:
+        raise RuntimeError(
+            "FAIL_CLOSED_SEM_HTTPX: dependencia httpx ausente (sem .venv?). "
+            "Rode bash install.sh ou use .venv/bin/python. Nao abre sem "
+            "verificar o proxy."
+        ) from exc
     t0 = time.time()
     try:
         with httpx.Client(proxy=proxy_url, timeout=timeout, follow_redirects=True) as client:
@@ -248,14 +279,29 @@ class LocalProxyForwarder:
         self._running = False
         self._thread: Optional[threading.Thread] = None
 
+    def is_alive(self) -> bool:
+        """Ouvindo de verdade (thread de accept viva), nao so registrado."""
+        return bool(self._running and self._sock is not None
+                    and self._thread is not None and self._thread.is_alive())
+
     def start(self) -> None:
-        if self._running:
+        if self.is_alive():
             return
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.bind(("127.0.0.1", self.listen_port))
-        self._sock.listen(64)
-        self._sock.settimeout(1.0)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", self.listen_port))
+        except OSError as exc:
+            sock.close()
+            raise RuntimeError(
+                f"FAIL_CLOSED_FORWARDER_PORTA_OCUPADA: 127.0.0.1:"
+                f"{self.listen_port} ja tem ouvinte (processo alheio ou "
+                "forwarder orfao de outra instancia). Nao abre: o Chrome "
+                "sairia por um proxy que nao e o do slot."
+            ) from exc
+        sock.listen(64)
+        sock.settimeout(1.0)
+        self._sock = sock
         self._running = True
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
@@ -356,7 +402,10 @@ def ensure_local_forwarder(slot_id: int, upstream: Dict[str, Any]) -> Tuple[int,
     port = 18000 + int(slot_id)
     with _FWD_LOCK:
         prev = _FORWARDERS.get(slot_id)
-        if prev and prev.upstream.get("url") == upstream.get("url"):
+        # Reuso so se vivo: accept loop morto com registro presente fazia
+        # o slot abrir com forwarder morto (verify mede o upstream direto,
+        # nao via forwarder) e toda navegacao falhava sem causa clara.
+        if prev and prev.upstream.get("url") == upstream.get("url") and prev.is_alive():
             return port, f"http://127.0.0.1:{port}"
         if prev:
             prev.stop()

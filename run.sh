@@ -17,4 +17,16 @@ if [ -f ".env" ]; then
   set +a
 fi
 
-exec /usr/bin/xvfb-run -a -s "-screen 0 1440x900x24" "$DIR/.venv/bin/python" -u "$DIR/motor_server.py"
+# Sem .venv (troca de VM/clone novo) o exec morria opaco e o systemd
+# entrava em loop de restart sem dizer o remedio.
+if [ ! -x "$DIR/.venv/bin/python" ]; then
+  echo "ERRO: $DIR/.venv/bin/python nao existe. Rode: bash install.sh" >&2
+  exit 1
+fi
+XVFB_RUN="$(command -v xvfb-run || true)"
+if [ -z "$XVFB_RUN" ]; then
+  echo "ERRO: xvfb-run nao encontrado. Instale o xvfb (sudo apt-get install -y xvfb)." >&2
+  exit 1
+fi
+
+exec "$XVFB_RUN" -a -s "-screen 0 1440x900x24" "$DIR/.venv/bin/python" -u "$DIR/motor_server.py"

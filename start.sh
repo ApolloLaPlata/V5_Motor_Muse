@@ -112,6 +112,13 @@ if [ "${MOTOR_V5_RESTART:-}" != "1" ] && curl --noproxy '*' -fsS --max-time 2 \
   echo ""
   exit 0
 fi
+# Sem .venv nao adianta matar o servidor velho para depois nao subir:
+# avisa antes, com o remedio, e preserva quem esta no ar.
+if [ ! -x "$DIR/.venv/bin/python" ]; then
+  echo "ERRO: $DIR/.venv/bin/python nao existe (troca de VM/clone novo?)."
+  echo "Rode: bash install.sh"
+  exit 1
+fi
 if [ -f "motor_v5.pid" ]; then
   OLD_PID="$(cat motor_v5.pid 2>/dev/null || true)"
   if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && ! pid_e_motor "$OLD_PID"; then

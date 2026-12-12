@@ -155,8 +155,13 @@ def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None,
         raw = e.read().decode("utf-8", errors="replace")
         print(f"HTTP {e.code}: {raw}", file=sys.stderr)
         raise SystemExit(1)
-    except Exception as e:
-        print(f"ERROR connecting to {url}: {e}", file=sys.stderr)
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        # Servidor morto/porta errada: mensagem clara, sem traceback.
+        print(f"ERRO: Motor V5 nao respondeu em {BASE_URL} ({e}). "
+              "Servidor desligado? Suba com: bash start.sh", file=sys.stderr)
+        raise SystemExit(1)
+    except ValueError as e:
+        print(f"ERRO: resposta nao-JSON de {url}: {e}", file=sys.stderr)
         raise SystemExit(1)
 
 

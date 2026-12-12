@@ -178,6 +178,8 @@ class PidsDoSlotTest(unittest.TestCase):
              mock.patch.object(ms.os, "kill",
                                side_effect=lambda pid, sig: sinais.append((pid, sig))), \
              mock.patch.object(ms.time, "sleep", return_value=None):
-            mortos = ms._matar_chrome_do_slot(2)
-        self.assertEqual(mortos, 3)
+            forcados = ms._matar_chrome_do_slot(2)
+        # Fechamento gracioso: 0 forcados (antes retornava a arvore
+        # inteira e o log fingia kill em massa).
+        self.assertEqual(forcados, 0)
         self.assertEqual(sinais, [(10, _signal.SIGTERM)])

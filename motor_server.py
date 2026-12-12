@@ -74,6 +74,35 @@ def _sanitize_bloated_preferences(chrome_dir: Path) -> None:
 _XVFB_PROC: Optional[subprocess.Popen] = None
 
 
+def _display_livre(num: int, base: Path = Path("/tmp")) -> bool:
+    """Display X livre; lock orfao (pid morto, ex.: troca de VM) e removido.
+
+    Sem isto, cada Xvfb morto deixava /tmp/.X<num>-lock e o proximo boot
+    pulava o display; 22 locks orfaos (99-120) = SEM_DISPLAY permanente.
+    Lock com pid vivo ou ilegivel = ocupado (conservador, nao remove).
+    """
+    sock = base / ".X11-unix" / f"X{num}"
+    lock = base / f".X{num}-lock"
+    if not sock.exists() and not lock.exists():
+        return True
+    try:
+        pid = int(lock.read_text(encoding="utf-8", errors="replace").strip())
+        os.kill(pid, 0)
+        return False  # dono vivo
+    except (ValueError, FileNotFoundError):
+        return False if sock.exists() else True
+    except ProcessLookupError:
+        pass  # dono morto: lock orfao
+    except PermissionError:
+        return False  # existe, de outro usuario
+    for p in (lock, sock):
+        try:
+            p.unlink()
+        except Exception:
+            pass
+    return not lock.exists()
+
+
 def _ensure_display() -> None:
     """Garante DISPLAY para o Chrome headed (MOTOR_V5_HEADLESS=false).
 
@@ -96,7 +125,7 @@ def _ensure_display() -> None:
             "instalado. Instale o xvfb ou use MOTOR_V5_HEADLESS=true."
         )
     for num in range(99, 121):
-        if Path(f"/tmp/.X11-unix/X{num}").exists() or Path(f"/tmp/.X{num}-lock").exists():
+        if not _display_livre(num):
             continue
         proc = subprocess.Popen(
             [xvfb, f":{num}", "-screen", "0", "1920x1200x24"],
@@ -115,15 +144,65 @@ def _ensure_display() -> None:
     raise RuntimeError("SEM_DISPLAY: Xvfb nao subiu em nenhum display 99-120.")
 
 
+def _limpar_locks_orfaos_perfil(slot_id: int, chrome_dir: Path) -> list:
+    """Remove SingletonLock/Socket/Cookie orfaos do perfil (troca de VM).
+
+    O SingletonLock e symlink 'hostname-pid' da VM antiga: com hostname
+    diferente o Chrome trata o perfil como em uso por outra maquina e
+    nao abre (headless morre opaco). So remove se NENHUM Chrome deste
+    slot esta vivo nesta VM (_pids_do_slot vazio) — perfil em uso de
+    verdade nunca e tocado. Cookies/sessao ficam intactos.
+    """
+    if _pids_do_slot(slot_id):
+        return []
+    removidos = []
+    for nome in ("SingletonLock", "SingletonSocket", "SingletonCookie",
+                 "DevToolsActivePort"):
+        p = chrome_dir / nome
+        try:
+            if p.is_symlink() or p.exists():
+                p.unlink()
+                removidos.append(nome)
+        except Exception:
+            pass
+    if removidos:
+        print(f"[motor-v5] slot #{slot_id}: locks orfaos do perfil "
+              f"removidos ({', '.join(removidos)}); nenhum Chrome do slot vivo",
+              flush=True)
+    return removidos
+
+
 def _launch_uc_chrome(slot_id: int, chrome_dir: Path, fp: Dict[str, Any], fwd_url: str, headless: bool):
     """Lança o Chrome real via undetected-chromedriver (síncrono; rodar em thread).
     Retorna (driver, cdp_port). O driver precisa ser guardado para fechar depois."""
-    import undetected_chromedriver as uc
-
     if not headless:
         _ensure_display()
     _sanitize_bloated_preferences(chrome_dir)
+    # Chrome deste slot vivo sem registro (orfao de servidor anterior ou
+    # cleanup que nao matou): lancar outro no mesmo perfil cai no
+    # singleton do Chrome e morre opaco. Slot aberto de verdade nem
+    # chega aqui (_start_slot devolve already_running).
+    orfaos = _pids_do_slot(slot_id)
+    if orfaos:
+        raise RuntimeError(
+            f"FAIL_CLOSED_CHROME_ORFAO_SLOT: {len(orfaos)} processo(s) "
+            f"Chrome do slot #{slot_id} vivos sem registro no servidor. "
+            "Feche o orfao (stop do slot/servidor) e tente de novo."
+        )
+    _limpar_locks_orfaos_perfil(slot_id, chrome_dir)
     cdp_port = _UC_CDP_PORT_BASE + slot_id
+    # Porta CDP ocupada (Chrome orfao do slot ou processo alheio): sem
+    # esta trava o UC falhava opaco ou, pior, o connect_over_cdp podia
+    # conectar num Chrome que nao e o deste slot/proxy. Fail-closed.
+    if _port_listening(cdp_port):
+        raise RuntimeError(
+            f"FAIL_CLOSED_CDP_PORTA_OCUPADA: 127.0.0.1:{cdp_port} ja tem "
+            f"ouvinte antes de abrir o slot #{slot_id} (Chrome orfao ou "
+            "processo alheio). Feche o orfao e tente de novo; nao conecto "
+            "em navegador que nao lancei."
+        )
+    import undetected_chromedriver as uc
+
     opts = uc.ChromeOptions()
     opts.add_argument("--no-sandbox")
     opts.add_argument("--disable-dev-shm-usage")
@@ -775,6 +854,10 @@ def _record_history(slot_id: int, url: str) -> None:
         return
     del history[index + 1 :]
     history.append(url)
+    # Teto: historico em memoria crescia sem limite em slot de vida longa.
+    excesso = len(history) - 200
+    if excesso > 0:
+        del history[:excesso]
     tel["history_index"] = len(history) - 1
 
 
@@ -1296,28 +1379,43 @@ def _matar_chrome_do_slot(slot_id: int) -> int:
             os.kill(pid, _signal.SIGTERM)
         except Exception:
             pass
+
+    def _esperar_morrer(tentativas: int) -> list:
+        for _ in range(tentativas):
+            restantes = _pids_do_slot(slot_id)
+            if not restantes:
+                return []
+            time.sleep(0.1)
+        return _pids_do_slot(slot_id)
+
     # Espera generosa pelo fechamento gracioso: Chrome precisa gravar
     # cookies/storage antes de morrer; matar cedo demais perde sessao
-    # recem-logada (journal de Cookies nao zerado).
-    for _ in range(80):
-        if not _pids_do_slot(slot_id):
-            return len(pids)
-        time.sleep(0.1)
-    for pid in _pids_do_slot(slot_id):
+    # recem-logada (journal de Cookies nao zerado). Retorna quantos
+    # precisaram de forca alem do TERM gracioso no principal (0 = limpo;
+    # antes retornava a arvore inteira e o log fingia kill em massa).
+    restantes = _esperar_morrer(80)
+    if not restantes:
+        return 0
+    forcados = len(restantes)
+    for pid in restantes:
         try:
             os.kill(pid, _signal.SIGTERM)
         except Exception:
             pass
-    for _ in range(20):
-        if not _pids_do_slot(slot_id):
-            return len(pids)
-        time.sleep(0.1)
-    for pid in _pids_do_slot(slot_id):
+    restantes = _esperar_morrer(20)
+    if not restantes:
+        return forcados
+    for pid in restantes:
         try:
             os.kill(pid, _signal.SIGKILL)
         except Exception:
             pass
-    return len(pids)
+    restantes = _esperar_morrer(20)
+    if restantes:
+        print(f"[motor-v5] AVISO slot #{slot_id}: {len(restantes)} processo(s) "
+              "Chrome ainda vivos apos SIGKILL (travados/D state?); "
+              "perfil e RAM podem ficar presos ate morrerem", flush=True)
+    return forcados
 
 
 async def _cleanup_slot(item: Dict[str, Any]) -> None:
@@ -1353,10 +1451,11 @@ async def _cleanup_slot(item: Dict[str, Any]) -> None:
     slot_id = item.get("accountId")
     if slot_id is not None:
         try:
-            mortos = await asyncio.to_thread(_matar_chrome_do_slot, int(slot_id))
-            if mortos:
-                print(f"[motor-v5] cleanup slot #{slot_id}: {mortos} processo(s) "
-                      "Chrome restantes encerrados", flush=True)
+            forcados = await asyncio.to_thread(_matar_chrome_do_slot, int(slot_id))
+            if forcados:
+                print(f"[motor-v5] cleanup slot #{slot_id}: {forcados} processo(s) "
+                      "Chrome restantes encerrados a forca (alem do "
+                      "fechamento gracioso)", flush=True)
         except Exception:
             pass
 
@@ -1412,7 +1511,9 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         proxy_info = resolve_slot_proxy(slot_id, override_proxy_url=proxy_url, proxy_mode=proxy_mode)
         # Se o proxy do slot e uma cadeia local sem ouvinte, sobe a cadeia
         # do proprio repo (proxy_cadeia.py) antes de verificar o IP.
-        _ensure_chain(slot_id, proxy_info["url"])
+        # Em thread: _ensure_chain dorme ate 15s esperando /saude e, direto
+        # no event loop, congelava status/telemetria/close de todos os slots.
+        await asyncio.to_thread(_ensure_chain, slot_id, proxy_info["url"])
         exit_ip = "DIRECT"
         fwd_url = ""
         proxy_state = "direct"
@@ -1459,34 +1560,39 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
         )
         try:
             browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            if browser.contexts:
+                ctx = browser.contexts[0]
+            else:
+                ctx_kwargs: Dict[str, Any] = {
+                    "locale": fp["locale"],
+                    "timezone_id": fp["timezone"],
+                    "viewport": fp["viewport"],
+                }
+                if fp.get("identity_mode") == "game_spoof":
+                    # Spoof explicito: UA de lista + geolocation permitida.
+                    ctx_kwargs["user_agent"] = fp["user_agent"]
+                    ctx_kwargs["geolocation"] = fp["geolocation"]
+                    ctx_kwargs["permissions"] = ["geolocation"]
+                ctx = await browser.new_context(**ctx_kwargs)
+            # native_coherent: script vazio, nada injetado (UC trata automacao).
+            # game_spoof: injeta platform/WebGL/canvas/hardware do slot.
+            stealth_script = build_stealth_init_script(fp)
+            if stealth_script:
+                await ctx.add_init_script(stealth_script)
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         except Exception:
-            # Sem limpeza, o Chrome orfao segurava perfil+porta CDP e toda
-            # reabertura seguinte falhava do mesmo jeito.
+            # Falha entre lancar o Chrome e registrar o slot (connect,
+            # contexto, pagina): sem limpeza o Chrome orfao segurava
+            # perfil+porta CDP e toda reabertura falhava do mesmo jeito.
             try:
                 await asyncio.to_thread(uc_driver.quit)
             except Exception:
                 pass
+            try:
+                await asyncio.to_thread(_matar_chrome_do_slot, slot_id)
+            except Exception:
+                pass
             raise
-        if browser.contexts:
-            ctx = browser.contexts[0]
-        else:
-            ctx_kwargs: Dict[str, Any] = {
-                "locale": fp["locale"],
-                "timezone_id": fp["timezone"],
-                "viewport": fp["viewport"],
-            }
-            if fp.get("identity_mode") == "game_spoof":
-                # Spoof explicito: UA de lista + geolocation permitida.
-                ctx_kwargs["user_agent"] = fp["user_agent"]
-                ctx_kwargs["geolocation"] = fp["geolocation"]
-                ctx_kwargs["permissions"] = ["geolocation"]
-            ctx = await browser.new_context(**ctx_kwargs)
-        # native_coherent: script vazio, nada injetado (UC trata automacao).
-        # game_spoof: injeta platform/WebGL/canvas/hardware do slot.
-        stealth_script = build_stealth_init_script(fp)
-        if stealth_script:
-            await ctx.add_init_script(stealth_script)
-        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
         _SLOTS[slot_id] = {
             "accountId": slot_id,
             "context": ctx,
@@ -1671,6 +1777,7 @@ async def _autostart_slots():
 async def _shutdown_limpo():
     """Desligar o servidor nao deixa Chrome/cadeia orfaos segurando
     perfil, porta CDP e porta da cadeia (orfaos provados em auditoria)."""
+    global _XVFB_PROC
     for sid, item in list(_SLOTS.items()):
         _SLOTS.pop(sid, None)
         await _cleanup_slot(item)
@@ -1682,6 +1789,15 @@ async def _shutdown_limpo():
         except Exception:
             pass
     _CHAINS.clear()
+    # Xvfb proprio morre com o servidor: start_new_session sem terminate
+    # vazava um Xvfb por restart (display ocupado p/ sempre).
+    if _XVFB_PROC is not None:
+        try:
+            if _XVFB_PROC.poll() is None:
+                _XVFB_PROC.terminate()
+        except Exception:
+            pass
+        _XVFB_PROC = None
 
 
 @app.get("/api/agent/fleet")
