@@ -10,11 +10,16 @@ cd "$DIR"
 
 bash "$DIR/update.sh" || true
 
+# Ambiente exportado (systemd: autostart de slot vazio) vence o .env.
+_AUTOSTART_EXPORTADO="${MOTOR_V5_AUTOSTART_SLOTS-__NAO_DEFINIDO__}"
 if [ -f ".env" ]; then
   set -a
   # shellcheck disable=SC1091
   source ".env"
   set +a
+fi
+if [ "$_AUTOSTART_EXPORTADO" != "__NAO_DEFINIDO__" ]; then
+  export MOTOR_V5_AUTOSTART_SLOTS="$_AUTOSTART_EXPORTADO"
 fi
 
 # Sem .venv (troca de VM/clone novo) o exec morria opaco e o systemd

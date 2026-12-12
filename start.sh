@@ -87,7 +87,11 @@ esperar_online() {
 }
 
 # -- caminho systemd (preferido quando instalado) -------------------------
-if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled motor-v5 >/dev/null 2>&1; then
+# Demanda sob demanda (Apollo): start explicito abre janela de uso
+# (padrao 30 min, renovada por uso/slot ativo); so dentro dela o
+# reconciliador religa se cair. Fora da demanda, desligado e desligado.
+echo "ligado $(( $(date +%s) + ${MOTOR_V5_DEMANDA_MIN:-30} * 60 ))" > "$DIR/motor_estado_desejado"
+if [ "${MOTOR_V5_SEM_SYSTEMD:-}" != "1" ] && command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/motor-v5.service ]; then
   systemctl restart motor-v5 || systemctl start motor-v5
   esperar_online "systemd motor-v5"
   exit $?

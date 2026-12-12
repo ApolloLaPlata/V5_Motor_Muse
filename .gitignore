@@ -12,3 +12,5 @@ cookies/
 
 backups/
 update.log
+motor_estado_desejado
+.restaurar-motor.lock

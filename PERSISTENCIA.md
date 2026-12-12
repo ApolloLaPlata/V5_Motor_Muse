@@ -47,3 +47,21 @@
 2. O Chromium do Playwright vive em `~/.cache` (fora do controle do repo).
 3. Se o upstream do proxy ficar inalcançável, o slot 1 não abre (fail-closed, por desenho).
 4. `start.sh` manual sem `DISPLAY` falha com HEADLESS=false — usar sempre a unidade.
+
+## Atualização 2026-12-12 — sob demanda com hook (correção do Apollo)
+
+Motor NÃO fica ligado direto. Mecanismo que sobrevive à troca de VM é
+o hook do runtime `motor-v5-saude` (definição/script em `~/hooks/`,
+poll 60 s, mesmo padrão comprovado do habblaud-saude/android-v5-saude),
+rodando `restaurar-motor.sh`. `/etc/systemd/system` é apagado na troca
+de VM; a unidade é reinstalada pelo reconciliador, desabilitada no
+boot, só como Restart=always dentro da demanda.
+
+- `start.sh` abre janela de demanda de 30 min
+  (`motor_estado_desejado`: `ligado <expira_epoch>`), renovada por
+  uso (`motor_cli.py`) e por slot ativo.
+- Queda dentro da demanda: hook religa só o servidor, autostart de
+  slot forçado vazio, log em `restaurar-motor.log`, aviso ao Maestro.
+- `stop.sh` grava `desligado`: hook nunca religa fora de demanda.
+  Servidor ocioso com demanda expirada é desligado limpo pelo
+  reconciliador. Desligado é desligado, status declara o estado.

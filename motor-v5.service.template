@@ -9,6 +9,9 @@ User=__MOTOR_USER__
 WorkingDirectory=__MOTOR_DIR__
 Environment=HOME=__MOTOR_HOME__
 EnvironmentFile=__MOTOR_DIR__/.env
+# Servidor apenas: slot so abre sob demanda explicita, nunca no
+# boot/restart (mesmo com MOTOR_V5_AUTOSTART_SLOTS=1 no .env).
+Environment=MOTOR_V5_AUTOSTART_SLOTS=
 ExecStart=/bin/bash __MOTOR_DIR__/run.sh
 Restart=always
 RestartSec=5

@@ -7,6 +7,9 @@ set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$DIR"
 
+# Desligamento intencional: reconciliador nao ressuscita servidor
+# desligado na mao (sob demanda). So start.sh volta a "ligado".
+echo "desligado" > "$DIR/motor_estado_desejado"
 PORT="${MOTOR_V5_PORT:-5055}"
 if [ -z "${MOTOR_V5_PORT:-}" ] && [ -f ".env" ]; then
   PORT="$(grep -E '^MOTOR_V5_PORT=' .env | tail -n 1 | cut -d= -f2 | tr -d '[:space:]')"
@@ -21,7 +24,9 @@ if curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/status" >/
   done
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled motor-v5 >/dev/null 2>&1 \
+# Unidade pode estar desabilitada no boot (sob demanda) e mesmo
+# assim ativa: para pelo systemd sempre que estiver ativa.
+if command -v systemctl >/dev/null 2>&1 \
    && systemctl is-active motor-v5 >/dev/null 2>&1; then
   systemctl stop motor-v5 || true
 fi

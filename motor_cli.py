@@ -2,6 +2,7 @@
 """Simple CLI for Motor V5 Linux (:5055) — designed for Muse AI agents and automation."""
 
 import argparse
+import time
 import json
 import os
 import sys
@@ -165,6 +166,17 @@ def _req(method: str, path: str, body: Optional[Dict[str, Any]] = None,
         raise SystemExit(1)
 
 
+def renovar_demanda() -> None:
+    """Uso real renova a janela de demanda (30 min) do Motor sob
+    demanda; sem uso, o reconciliador desliga limpo e nao religa."""
+    try:
+        estado = Path(__file__).with_name("motor_estado_desejado")
+        if estado.read_text(encoding="utf-8").startswith("ligado"):
+            estado.write_text(f"ligado {int(time.time()) + 1800}\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Motor V5 Linux CLI (:5055)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -249,6 +261,7 @@ def main() -> None:
     p_cl.add_argument("--slot", type=int, default=1)
 
     args = ap.parse_args()
+    renovar_demanda()
 
     if args.cmd == "status":
         print(json.dumps(_req("GET", "/api/status"), indent=2, ensure_ascii=False))
