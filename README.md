@@ -164,6 +164,17 @@ fail-closed, timezone casando com a cidade do proxy. Implementado em
   `contas[].ip_saida` do MAPA-CONTAS, path em `V5_MAPA_CONTAS`). Divergiu:
   `FAIL_CLOSED_EXIT_IP_MISMATCH` e não abre. Sem proxy/proxy morto:
   fail-closed, nunca navega direto (kill-switch).
+- **Geo multi-fonte fail-closed (2026-12-12):** o IP de saída medido pelo
+  proxy é geolocalizado em 4 fontes (ip-api.com, ipwho.is, ipinfo.io,
+  db-ip.com). Divergência de país/fuso entre fontes — ou menos de 2 fontes
+  respondendo — é `FAIL_CLOSED_GEO_INCOERENTE` e o slot não abre/loga
+  (fonte única dizia São Paulo e o Google localizou Hale Center, TX, EUA).
+  Coerente: timezone/locale derivados do consenso das fontes. Desligar só
+  explícito: `MOTOR_V5_GEO_CHECK=off` (setup/diagnóstico, não produção).
+- **Fechamento manual é definitivo no processo:** slot fechado via stop
+  não reabre por navigate/import (`SLOT_FECHADO_MANUALMENTE`); só start
+  explícito ou autostart de boot reabre. Start devolve `started_now` /
+  `already_running` explícitos.
 - **Anti-rotação (inviolável):** conta existente não muda de rede. Proxy
   com erro/morto = conta para e ticket humano; nunca rotaciona para outro
   proxy, nunca troca de IP para contornar bloqueio/captcha. Override com

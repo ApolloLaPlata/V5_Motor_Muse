@@ -279,6 +279,7 @@ def _discover_chrome_bin() -> str:
     )
 
 from fingerprint import build_stealth_init_script, get_slot_profile_dir, load_or_create_fingerprint
+from geo_proxy import verificar_geo_ip
 from proxy_guard import ensure_local_forwarder, load_slots, parse_proxy_url, resolve_slot_proxy, save_slot_config, stop_local_forwarder, verify_proxy_exit
 from regras_proxy import (
     FreioAtivoError,
@@ -311,6 +312,13 @@ _CAPTURE_LOCKS: Dict[int, asyncio.Lock] = {}
 # reabre slot morto/fechado precisa lembrar proxy_mode=clean, senao a
 # auto-cura morre em FAIL_CLOSED_NO_PROXY num slot que estava aberto.
 _SLOT_RUNTIME: Dict[int, Dict[str, Any]] = {}
+# Quem segura o lock de operacao de cada slot (nome + desde quando):
+# SLOT_OCUPADO sem dono era fila cega repetida sem diagnostico.
+_OP_HOLDERS: Dict[int, Dict[str, Any]] = {}
+# Slots fechados MANUALMENTE neste processo: navigate/import nao
+# reabrem sozinhos (auto-cura so para zumbi, nao para fechamento
+# deliberado); so start explicito reabre. Autostart e so no boot.
+_STOPPED_MANUALLY: set = set()
 
 
 def _op_lock(slot_id: int) -> asyncio.Lock:
@@ -335,14 +343,27 @@ class SlotOcupadoError(RuntimeError):
 
 async def _acquire(lock: asyncio.Lock, slot_id: int, espera_sec: float, o_que: str) -> None:
     """Espera o lock com teto: fila infinita vira 503 honesto com retry,
-    nao um HTTP pendurado ate o timeout do cliente."""
+    nao um HTTP pendurado ate o timeout do cliente. O erro nomeia quem
+    segura o lock e ha quanto tempo (fila cega repetida, 2026-12-12)."""
     try:
         await asyncio.wait_for(lock.acquire(), timeout=espera_sec)
     except asyncio.TimeoutError:
+        holder = _OP_HOLDERS.get(int(slot_id)) or {}
+        desde = holder.get("desde")
+        ha = f" ha {time.time() - desde:.0f}s" if desde else ""
+        quem = holder.get("op") or "outro comando"
         raise SlotOcupadoError(
-            f"SLOT_OCUPADO: slot #{slot_id} ocupado com outro comando "
-            f"({o_que} esperou {espera_sec:.0f}s na fila). Tente de novo."
+            f"SLOT_OCUPADO: slot #{slot_id} ocupado por {quem}{ha} "
+            f"({o_que} esperou {espera_sec:.0f}s na fila). "
+            "retry_after_sec=5; nao repita em loop apertado."
         )
+    if lock is _OP_LOCKS.get(int(slot_id)):
+        _OP_HOLDERS[int(slot_id)] = {"op": o_que, "desde": time.time()}
+
+
+def _release_op(lock: asyncio.Lock, slot_id: int) -> None:
+    _OP_HOLDERS.pop(int(slot_id), None)
+    lock.release()
 
 
 def _serialized(fn=None, *, espera_sec: float = 15.0):
@@ -368,7 +389,7 @@ def _serialized(fn=None, *, espera_sec: float = 15.0):
             try:
                 return await f(*args, **kwargs)
             finally:
-                lock.release()
+                _release_op(lock, sid)
 
         return wrapper
 
@@ -781,6 +802,17 @@ def _slot_telemetry(slot_id: int) -> Dict[str, Any]:
         "last_error": tel.get("last_error"),
         "capture_fps": capture_fps,
         "frame_age_sec": round(agora - tel["last_frame_at"], 1) if tel.get("last_frame_at") else None,
+        # Frame congelado nao finge ao vivo: >10s sem frame novo com o
+        # slot vivo = frame_stale explicito (congelou ~3min sem aviso,
+        # 2026-12-12). Painel/cliente mostra o selo em vez da imagem velha.
+        "frame_stale": bool(vivo and tel.get("last_frame_at")
+                            and agora - tel["last_frame_at"] > 10),
+        "last_capture_error": tel.get("last_capture_error"),
+        "last_capture_error_at": tel.get("last_capture_error_at"),
+        "geo_proxy": info.get("geo_proxy"),
+        "op_em_curso": (_OP_HOLDERS.get(slot_id) or {}).get("op"),
+        "op_desde_sec": (round(agora - _OP_HOLDERS[slot_id]["desde"], 1)
+                         if slot_id in _OP_HOLDERS else None),
         "navigation_age_sec": round(agora - tel["last_navigation_at"], 1) if tel.get("last_navigation_at") else None,
         "last_capture_ms": tel.get("last_capture_ms"),
         "last_frame_bytes": tel.get("last_frame_bytes"),
@@ -1500,6 +1532,8 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
                 "status": "OK",
                 "accountId": slot_id,
                 "already_running": True,
+                "started_now": False,
+                "motivo": "slot ja estava aberto; nada foi reiniciado",
                 "url": page.url,
                 "exit_ip": existing["exit_ip"],
                 "fingerprint": existing["fingerprint"],
@@ -1523,11 +1557,35 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             exit_ip = chk["exit_ip"]
             proxy_state = "verified_on_open"
             proxy_verified_at = round(time.time(), 3)
+            # Geo multi-fonte do IP MEDIDO pelo proxy: fonte unica mentiu
+            # (mapa Sao Paulo, Google Hale Center TX, 2026-12-12).
+            # Divergencia de pais/fuso ou <2 fontes = fail-closed, nao
+            # abre. Coerente: timezone/locale derivados do consenso.
+            geo_proxy_info = None
+            if os.environ.get("MOTOR_V5_GEO_CHECK", "on").strip().lower() != "off":
+                tz_cfg = (load_slots().get(str(slot_id)) or {}).get("timezone") \
+                    or proxy_info.get("timezone") or "America/Sao_Paulo"
+                geo_proxy_info = await asyncio.to_thread(
+                    verificar_geo_ip, exit_ip, tz_cfg)
+                if not geo_proxy_info.get("coerente"):
+                    raise RuntimeError(
+                        f"FAIL_CLOSED_GEO_INCOERENTE: slot #{slot_id} IP de "
+                        f"saida {exit_ip} geo {geo_proxy_info.get('status')}: "
+                        f"{geo_proxy_info.get('motivo')}. Nao abre/loga: "
+                        "proxy com localizacao incoerente queima a conta. "
+                        "Trocar o proxy e decisao humana (anti-rotacao)."
+                    )
             _, fwd_url = ensure_local_forwarder(slot_id, proxy_info)
 
         slots_cfg = load_slots()
         slot_cfg = dict(slots_cfg.get(str(slot_id)) or {})
-        # Timezone/locale da geolocalizacao do proxy (cfg ou MAPA-CONTAS).
+        # Timezone/locale da localizacao REAL medida (consenso multi-
+        # fonte) vence cfg/mapa; sem geo (check off/clean), cfg/mapa.
+        geo_info = locals().get("geo_proxy_info") or {}
+        if geo_info.get("timezone"):
+            slot_cfg["timezone"] = geo_info["timezone"]
+        if geo_info.get("locale"):
+            slot_cfg["locale"] = geo_info["locale"]
         slot_cfg.setdefault("timezone", proxy_info.get("timezone") or "America/Sao_Paulo")
         slot_cfg.setdefault("locale", proxy_info.get("locale") or "pt-BR")
         fp = load_or_create_fingerprint(slot_id, slot_cfg)
@@ -1603,6 +1661,7 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
             "proxy_mode": proxy_info["proxy_mode"],
             "proxy_state": proxy_state,
             "proxy_verified_at": proxy_verified_at,
+            "geo_proxy": locals().get("geo_proxy_info"),
             "fingerprint": fp,
             "started_at": time.time(),
             "telemetry": _new_slot_telemetry(page.url, viewport=fp.get("viewport")),
@@ -1634,9 +1693,12 @@ async def _start_slot(slot_id: int, url: str = "about:blank", proxy_url: str = "
                   flush=True)
         if url and url != "about:blank":
             await _navigate_timed(slot_id, page, "goto", url)
+        _STOPPED_MANUALLY.discard(slot_id)
         return {
             "status": "OK",
             "accountId": slot_id,
+            "already_running": False,
+            "started_now": True,
             "url": page.url,
             "exit_ip": exit_ip,
             "proxy_host": _SLOTS[slot_id]["proxy_host"],
@@ -1668,12 +1730,19 @@ def _fechar_auxiliares_slot(slot_id: int) -> None:
 async def _stop_slot(slot_id: int) -> Dict[str, Any]:
     async with _LOCK:
         item = _SLOTS.pop(slot_id, None)
+        # Fechamento deliberado: navigate/import NAO reabrem sozinhos;
+        # so start explicito (ou autostart de boot) reabre.
+        _STOPPED_MANUALLY.add(int(slot_id))
         if not item:
             _fechar_auxiliares_slot(slot_id)
-            return {"status": "OK", "accountId": slot_id, "was_running": False}
+            return {"status": "OK", "accountId": slot_id, "was_running": False,
+                    "stopped": False,
+                    "motivo": "slot ja estava fechado; marcado fechado manual"}
         await _cleanup_slot(item)
         _fechar_auxiliares_slot(slot_id)
-        return {"status": "OK", "accountId": slot_id, "stopped": True}
+        return {"status": "OK", "accountId": slot_id, "was_running": True,
+                "stopped": True,
+                "motivo": "fechado manual; navigate nao reabre sozinho"}
 
 
 # Erros sempre JSON curto (nunca 500 texto puro com traceback no log):
@@ -1876,6 +1945,12 @@ async def api_stop(id: int = Query(1)):
 
 @app.post("/api/agent/navigate")
 async def api_navigate(req: NavigateReq):
+    if req.accountId in _STOPPED_MANUALLY and req.accountId not in _SLOTS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"SLOT_FECHADO_MANUALMENTE: slot #{req.accountId} foi "
+                   "fechado deliberadamente; navigate nao reabre sozinho. "
+                   "Abra com POST /api/command/start.")
     if req.accountId not in _SLOTS or not _slot_alive(_SLOTS[req.accountId]):
         # Slot ausente ou zumbi: (re)abre ja navegando (auto-cura), no
         # mesmo modo da abertura anterior (clean nao vira fail-closed).
@@ -1888,7 +1963,7 @@ async def api_navigate(req: NavigateReq):
         page = _pick_page(_SLOTS[req.accountId]["context"])
         return await _navigate_timed(req.accountId, page, "goto", req.url)
     finally:
-        lock.release()
+        _release_op(lock, req.accountId)
 
 
 async def _nav_action(req: NavActionReq, action: str):
@@ -1905,7 +1980,7 @@ async def _nav_action(req: NavActionReq, action: str):
         except Exception as exc:
             raise HTTPException(status_code=502, detail=_sanitize_error(exc))
     finally:
-        lock.release()
+        _release_op(lock, req.accountId)
 
 
 @app.post("/api/agent/back")
@@ -2123,10 +2198,21 @@ def _prune_screenshots(keep: int = 100, max_age_days: float = 7.0) -> int:
 
 
 @app.post("/api/agent/screenshot")
-@_serialized
 async def api_screenshot(accountId: int = Query(1), full_page: bool = Query(False)):
+    # Lock de CAPTURA, nao o de operacao: screenshot atras de um eval de
+    # 30s so gerava SLOT_OCUPADO repetido (2026-12-12); captura nao mexe
+    # na pagina e ja tem lock proprio, igual ao screenshot_b64.
     if accountId not in _SLOTS:
         raise HTTPException(status_code=404, detail=f"Slot #{accountId} nao esta aberto")
+    clock = _capture_lock(accountId)
+    await _acquire(clock, accountId, 6.0, "screenshot")
+    try:
+        return await _screenshot_locked(accountId, full_page)
+    finally:
+        clock.release()
+
+
+async def _screenshot_locked(accountId: int, full_page: bool):
     page = _pick_page(_SLOTS[accountId]["context"])
     # Nome unico em ms: duas capturas no mesmo segundo sobrescreviam o
     # mesmo arquivo e o path anterior passava a apontar p/ outra imagem.
@@ -2470,6 +2556,10 @@ async def _screenshot_b64_locked(accountId: int, quality: int, scale: float,
                       "degrade_reason": budget["degrade_reason"] or "captura_lenta"}
             raw = await _capture_jpeg(accountId, page, quality, scale)
         except Exception as exc:
+            tel_erro = _SLOTS[accountId].setdefault(
+                "telemetry", _new_slot_telemetry(page.url))
+            tel_erro["last_capture_error"] = _sanitize_error(exc, 160)
+            tel_erro["last_capture_error_at"] = round(time.time(), 3)
             raise HTTPException(
                 status_code=503,
                 detail="CAPTURA_INDISPONIVEL: pagina nao entregou frame "
@@ -2487,6 +2577,8 @@ async def _screenshot_b64_locked(accountId: int, quality: int, scale: float,
     tel["last_frame_quality"] = quality
     tel["last_frame_scale"] = scale
     tel["last_frame_at"] = round(now, 3)
+    tel["last_capture_error"] = None
+    tel["last_capture_error_at"] = None
     tel["last_frame_hash"] = frame_hash
     tel["url"] = page.url
     vp = tel.get("viewport") or {"width": 0, "height": 0}
@@ -2530,6 +2622,11 @@ async def api_get_cookies(accountId: int = Query(1)):
 
 @app.post("/api/agent/import_cookies")
 async def api_import_cookies(req: ImportCookiesReq):
+    if req.accountId in _STOPPED_MANUALLY and req.accountId not in _SLOTS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"SLOT_FECHADO_MANUALMENTE: slot #{req.accountId} "
+                   "fechado deliberadamente; abra com start explicito.")
     if req.accountId not in _SLOTS:
         modo = (_SLOT_RUNTIME.get(req.accountId) or {}).get("proxy_mode")
         await _start_slot(req.accountId, proxy_mode=modo)

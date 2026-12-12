@@ -249,9 +249,19 @@ def detectar_sinal_bloqueio(status: Optional[int] = None, url: str = "",
         return "http_429"
     if url:
         try:
-            path = urlparse(str(url)).path.lower()
+            parsed = urlparse(str(url))
+            path = parsed.path.lower()
+            host = (parsed.hostname or "").lower()
         except Exception:
-            path = ""
+            path, host = "", ""
+        # Fluxo normal de login do Google NÃO é checkpoint: a página de
+        # senha esperada (/v3/signin/challenge/pwd) disparava o freio e
+        # congelava o slot no meio do login autorizado (2026-12-12).
+        # Só o caminho de autenticação do accounts.google.com é isento;
+        # /checkpoint e challenge de qualquer outro host seguem freando.
+        if host == "accounts.google.com" and (
+                "/signin/" in path or path.endswith("/servicelogin")):
+            return None
         segmentos = [s for s in path.split("/") if s]
         if any(s in _SEGMENTOS_CAPTCHA for s in segmentos):
             return "captcha"

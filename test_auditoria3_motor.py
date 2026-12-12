@@ -174,6 +174,9 @@ class StartOrfaoTest(unittest.TestCase):
              mock.patch.object(ms, "_ensure_chain"), \
              mock.patch.object(ms, "verify_proxy_exit",
                                return_value={"exit_ip": "203.0.113.7"}), \
+             mock.patch.object(ms, "verificar_geo_ip", return_value={
+                 "coerente": True, "status": "coerente",
+                 "timezone": "America/Sao_Paulo", "locale": "pt-BR"}), \
              mock.patch.object(ms, "ensure_local_forwarder",
                                return_value=(18098, "http://127.0.0.1:18098")), \
              mock.patch.object(ms, "load_slots", return_value={}), \
