@@ -1232,6 +1232,38 @@ def _chain_saude(port: int, timeout: float = 15.0) -> bool:
     return False
 
 
+def _upstream_da_cadeia(slot_id: int) -> str:
+    """Upstream (Webshare) da cadeia local, sem ecoar credencial.
+
+    Ordem: V5_PROXY_URL_<N> (V5_PROXY_URL so slot 1) e, na falta, o
+    proxy proprio depositado pelo bootstrap da infra em
+    ~/.config/v5-apollo/proxy.txt (600). Caso real slot 38
+    (2026-12-17): slot configurado com a cadeia loopback do template
+    (127.0.0.1:19001) e sem V5_PROXY_URL_38 no .env morria em
+    FAIL_CLOSED_NO_CHAIN_UPSTREAM mesmo com o proxy.txt presente.
+    """
+    upstream = (
+        os.environ.get(f"V5_PROXY_URL_{slot_id}")
+        or (os.environ.get("V5_PROXY_URL") if int(slot_id) == 1 else "")
+        or ""
+    ).strip()
+    if upstream and "USUARIO:SENHA" not in upstream and "IP_PROXY" not in upstream:
+        return upstream
+    try:
+        caminho = Path.home() / ".config" / "v5-apollo" / "proxy.txt"
+        for linha in caminho.read_text(encoding="utf-8").splitlines():
+            candidato = linha.strip()
+            if not candidato or "://" not in candidato:
+                continue
+            host = (urlparse(candidato).hostname or "").lower()
+            if host in ("127.0.0.1", "localhost"):
+                continue
+            return candidato
+    except OSError:
+        pass
+    return ""
+
+
 def _ensure_chain(slot_id: int, proxy_url: str) -> None:
     """Garante a cadeia local de encadeamento (proxy_cadeia.py) quando o
     proxy do slot aponta para um endereco de loopback sem ninguem ouvindo.
@@ -1240,10 +1272,10 @@ def _ensure_chain(slot_id: int, proxy_url: str) -> None:
     -> proxy Webshare -> destino. Sem ela, a VM nao alcanca o Webshare
     direto (a rede bloqueia TCP direto para o proxy de saida).
 
-    O upstream (Webshare) vem SOMENTE de variavel de ambiente:
-    V5_PROXY_URL (slot 1) ou V5_PROXY_URL_<N> (demais slots). As
+    O upstream (Webshare) vem de V5_PROXY_URL_<N> (V5_PROXY_URL so
+    slot 1) ou do proxy.txt do bootstrap (ver _upstream_da_cadeia). As
     credenciais vao por ambiente (WEBSHARE_PROXY_USER/PASS), NUNCA na
-    linha de comando nem em arquivo. Se a porta ja tem ouvinte, nao faz
+    linha de comando. Se a porta ja tem ouvinte, nao faz
     nada (respeita cadeia externa ja em execucao).
     """
     u = urlparse(proxy_url or "")
@@ -1256,16 +1288,13 @@ def _ensure_chain(slot_id: int, proxy_url: str) -> None:
     prev = _CHAINS.get(slot_id)
     if prev is not None and prev.poll() is None:
         return
-    upstream = (
-        os.environ.get(f"V5_PROXY_URL_{slot_id}")
-        or (os.environ.get("V5_PROXY_URL") if int(slot_id) == 1 else "")
-        or ""
-    ).strip()
-    if not upstream or "USUARIO:SENHA" in upstream or "IP_PROXY" in upstream:
+    upstream = _upstream_da_cadeia(slot_id)
+    if not upstream:
         raise RuntimeError(
             f"FAIL_CLOSED_NO_CHAIN_UPSTREAM: Slot #{slot_id} aponta para cadeia local "
             f"127.0.0.1:{port} sem ninguem ouvindo e sem upstream configurado. "
-            f"Configure V5_PROXY_URL_{slot_id} ou V5_PROXY_URL no .env."
+            f"Configure V5_PROXY_URL_{slot_id} no .env ou rode o bootstrap "
+            f"da infra (deposita ~/.config/v5-apollo/proxy.txt)."
         )
     parsed = parse_proxy_url(upstream)
     env = dict(os.environ)

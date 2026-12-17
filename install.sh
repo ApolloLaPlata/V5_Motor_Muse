@@ -39,6 +39,51 @@ else
   fi
 fi
 
+# Chromedriver do undetected-chromedriver: provisionar AQUI, via curl
+# (respeita o proxy de saida da VM). Sem o binario em
+# ~/.local/share/undetected_chromedriver/, o UC tenta baixar via urllib
+# a cada start e morre nesta rede: HTTP 403 (slot 28, 2026-12-17) ou
+# SSL WRONG_VERSION_NUMBER (slot 24, urllib fora do proxy de saida).
+# Versao = versao do Chrome do Playwright (driver e Chrome casados).
+UC_DRIVER="${MOTOR_V5_UC_DRIVER:-$HOME/.local/share/undetected_chromedriver/undetected_chromedriver}"
+if [ -x "$UC_DRIVER" ]; then
+  echo "Chromedriver UC ja presente: $UC_DRIVER"
+else
+  CHROME_BIN="$(ls "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome 2>/dev/null | sort | tail -n 1)"
+  CHROME_VER=""
+  if [ -n "$CHROME_BIN" ]; then
+    CHROME_VER="$("$CHROME_BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)"
+  fi
+  if [ -n "$CHROME_VER" ] && command -v curl >/dev/null 2>&1; then
+    echo "Baixando chromedriver $CHROME_VER (Chrome for Testing, via curl)..."
+    TMP_DRIVER="$(mktemp -d)"
+    if curl -fsSL -m 180 -o "$TMP_DRIVER/driver.zip" \
+        "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VER}/linux64/chromedriver-linux64.zip" \
+      && python3 - "$TMP_DRIVER/driver.zip" "$UC_DRIVER" <<'PY'
+import os, sys, zipfile
+zip_path, destino = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(zip_path) as z:
+    nome = [n for n in z.namelist() if n.endswith("/chromedriver") or n == "chromedriver"][0]
+    dados = z.read(nome)
+os.makedirs(os.path.dirname(destino), exist_ok=True)
+with open(destino, "wb") as f:
+    f.write(dados)
+os.chmod(destino, 0o755)
+PY
+    then
+      echo "Chromedriver UC instalado: $UC_DRIVER ($("$UC_DRIVER" --version 2>/dev/null | head -n 1))"
+    else
+      echo "AVISO: nao baixou o chromedriver $CHROME_VER. O slot pode falhar"
+      echo "no download do driver (403/SSL). Reinstale com rede ou copie o"
+      echo "binario para $UC_DRIVER."
+    fi
+    rm -rf "$TMP_DRIVER"
+  else
+    echo "AVISO: sem Chrome do Playwright ou sem curl; chromedriver UC nao"
+    echo "provisionado. O slot pode falhar no download do driver (403/SSL)."
+  fi
+fi
+
 # Chrome headed (MOTOR_V5_HEADLESS=false) precisa de display virtual:
 # sem Xvfb o slot nao abre (start.sh/run.sh usam xvfb-run; o servidor
 # sobe Xvfb proprio como fallback). Avisa cedo em vez de falhar no open.
