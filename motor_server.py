@@ -1802,20 +1802,42 @@ async def _handler_generico(_req, exc: Exception):
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard():
+    """Painel bilateral: lista TODOS os slots configurados; Entrar abre
+    o slot da outra conta (proxy/sessao DELA) no muse.ai pra falar.
+    Fechar nao desloga. Slot sem proxy/sessao provisionados falha
+    fechado e mostra o erro, sem logar no navegador errado."""
+    configurados = load_slots()
     cards = []
-    for sid, info in sorted(_SLOTS.items()):
-        try:
-            p = _pick_page(info["context"])
-            cur_url = p.url
-        except Exception:
-            cur_url = "closed"
+    for sid in sorted((int(k) for k in configurados if str(k).isdigit())):
+        info = _SLOTS.get(sid)
+        nome = _html.escape(str(configurados.get(str(sid), {}).get("name", f"slot {sid}")))
+        estado = "aberto" if info and _slot_alive(info) else "fechado"
         cards.append(
-            f"<div style='border:1px solid #334155;padding:12px;border-radius:10px;background:#0f172a;margin:8px 0'>"
-            f"<b>Slot #{sid}</b> | Exit IP: <code>{_html.escape(str(info['exit_ip']))}</code> | Proxy: <code>{_html.escape(str(info['proxy_host']))}</code><br/>"
-            f"URL: <code>{_html.escape(str(cur_url))}</code> | Identidade: <small>{_html.escape(str(info['fingerprint'].get('identity_mode', 'native_coherent')))}</small></div>"
-        )
-    body = "".join(cards) or "<p>Nenhum slot aberto no momento. Use <code>motor_cli.py open --slot 1</code>.</p>"
-    return f"<html><body style='background:#020617;color:#e2e8f0;font-family:sans-serif;padding:24px'><h2>Motor V5 Linux (Muse VM :5055)</h2>{body}</body></html>"
+            f"<div class=card><b>{sid} · {nome}</b><span>{estado}</span>"
+            f"<button onclick=entrar({sid})>Entrar e falar</button>"
+            f"<button onclick=fechar({sid})>Fechar sem deslogar</button></div>")
+    body = "".join(cards) or "<p>Nenhum slot configurado. Provisione os slots da equipe (kit) e recarregue.</p>"
+    return ("<html><head><meta charset=utf-8><meta name=color-scheme content=dark>"
+      "<title>Motor V5 — slots da equipe</title><style>"
+      "body{background:#12081f;color:#e8eaed;font-family:sans-serif;margin:16px}"
+      ".card{border:1px solid #334155;border-radius:10px;padding:10px;margin:8px 0;"
+      "display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:#171a21}"
+      "button{background:#7c3aed;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:700}"
+      "span{color:#9aa0a8}</style></head><body>"
+      "<h2>Motor V5 — falar com a equipe</h2>"
+      "<p>Entrar abre o slot da outra conta, com proxy e sessao dela. Fechar nao desloga.</p>"
+      "<p id=msg></p>" + body +
+      "<script>async function post(u,b){let r=await fetch(u,{method:'POST',"
+      "headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});"
+      "return [r.status,await r.json().catch(()=>({}))]}"
+      "async function entrar(s){msg.textContent='abrindo slot '+s+'...';"
+      "let[a,b]=await post('/api/command/start',{accountId:s});"
+      "if(a!=200){msg.textContent='slot '+s+' nao abriu: '+JSON.stringify(b);return}"
+      "await post('/api/agent/navigate',{accountId:s,url:'https://muse.ai'});"
+      "msg.textContent='slot '+s+' aberto no muse.ai. Fala la.';"
+      "setTimeout(()=>location.reload(),1500)}"
+      "async function fechar(s){await post('/api/command/stop',{accountId:s});location.reload()}"
+      "</script></body></html>")
 
 
 def _resolve_status_slot(accountId: Optional[int] = None,
